@@ -126,6 +126,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             aea_redirect('drafts', 'Draft deleted.');
         }
 
+        if ($op === 'bulk_apply_template' || $op === 'bulk_delete') {
+            $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['draft_ids'] ?? [])))));
+            if (!$ids) throw new RuntimeException('Select at least one draft first.');
+            if ($op === 'bulk_apply_template') {
+                $tid = (int)($_POST['template_id'] ?? 0);
+                $q = $db->prepare('SELECT * FROM aea_templates WHERE id = ? AND active = 1');
+                $q->execute([$tid]);
+                $tpl = $q->fetch();
+                if (!$tpl) throw new RuntimeException('Select a template to apply.');
+                $done = 0;
+                $skipped = 0;
+                foreach ($ids as $id) {
+                    $draft = aea_draft($id);
+                    if (!$draft || !aea_can_edit($user, $draft) || $draft['status'] === 'sent') { $skipped++; continue; }
+                    $ctx = aea_draft_context((int)$draft['app_id']);
+                    if (!$ctx) { $skipped++; continue; }
+                    [$newSubject, $newBody] = aea_render_template($tpl, $ctx);
+                    $db->prepare('UPDATE aea_drafts SET subject = ?, body = ?, template_id = ?, updated_at = ? WHERE id = ?')
+                       ->execute([$newSubject, $newBody, $tid, aea_now(), $id]);
+                    $done++;
+                }
+                $msg = 'Template applied to ' . $done . ' draft' . ($done === 1 ? '' : 's') . '.';
+                if ($skipped > 0) $msg .= ' Skipped ' . $skipped . ' draft' . ($skipped === 1 ? '' : 's') . ' (sent, missing details or no access).';
+                aea_redirect('drafts', $msg);
+            }
+            $done = 0;
+            $skipped = 0;
+            foreach ($ids as $id) {
+                $draft = aea_draft($id);
+                if (!$draft || !aea_can_edit($user, $draft) || $draft['status'] === 'sent') { $skipped++; continue; }
+                foreach (aea_attachments($id) as $a) aea_delete_attachment($id, (int)$a['id']);
+                $db->prepare('DELETE FROM aea_drafts WHERE id = ?')->execute([$id]);
+                $done++;
+            }
+            $msg = 'Deleted ' . $done . ' draft' . ($done === 1 ? '' : 's') . '.';
+            if ($skipped > 0) $msg .= ' Skipped ' . $skipped . ' draft' . ($skipped === 1 ? '' : 's') . ' (sent or no access).';
+            aea_redirect('drafts', $msg);
+        }
+
         if ($op === 'template_save') {
             if (!$isAdmin) throw new RuntimeException('Only administrators can manage templates.');
             $tid = (int)($_POST['template_id'] ?? 0);
@@ -414,49 +453,77 @@ require __DIR__ . '/includes/menu.php';
                 <?php if (!$drafts): ?>
                     <p class="muted">No drafts yet. Add an application to a requirement and the draft will appear here.</p>
                 <?php else: ?>
-                    <p class="muted"><?= $canSeeAll ? 'All application email drafts are shown with the email status.' : 'Your application email drafts are shown with the email status.' ?> Sent = email sent, Not sent = draft not sent yet, Failed = send error.</p>
-                    <div class="scroll">
-                        <table>
-                            <thead>
-                                <tr>
-                                    <th>Created</th>
-                                    <th>SM</th>
-                                    <th>Consultant</th>
-                                    <th>Requirement</th>
-                                    <th>To</th>
-                                    <th>From</th>
-                                    <th>Email Status</th>
-                                    <th>Action</th>
-                                </tr>
-                            </thead>
-                            <tbody>
-                            <?php foreach ($drafts as $d):
-                                $status = (string)$d['status'];
-                                $cls = $status === 'sent' ? 'aea-sent' : ($status === 'failed' ? 'aea-failed' : 'aea-draft');
-                                $statusLabel = $status === 'sent' ? 'Sent' : ($status === 'failed' ? 'Failed' : 'Not sent');
-                                $cname = trim(($d['cfname'] ?? '') . ' ' . ($d['cmname'] ?? '') . ' ' . ($d['clname'] ?? ''));
-                            ?>
-                                <tr>
-                                    <td><?= aea_h(aea_local($d['created_at'])) ?></td>
-                                    <td><?= aea_h($d['sm_name'] ?? '') ?><?php if (!empty($d['creator_name']) && ($d['creator_name'] ?? '') !== ($d['sm_name'] ?? '')): ?><br><span class="muted">by <?= aea_h($d['creator_name']) ?></span><?php endif; ?></td>
-                                    <td><?= aea_h($cname) ?></td>
-                                    <td><?= aea_h($d['job_title'] ?? '') ?><?php if (!empty($d['rlocation'])): ?><br><span class="muted"><?= aea_h($d['rlocation']) ?></span><?php endif; ?></td>
-                                    <td><?= aea_h($d['to_email'] ?? '') ?></td>
-                                    <td><?= aea_h($d['from_email'] ?? '') ?></td>
-                                    <td>
-                                        <span class="aea-label <?= $cls ?>"><?= aea_h($statusLabel) ?></span>
-                                        <?php if ($status === 'sent' && !empty($d['sent_at'])): ?><br><span class="muted"><?= aea_h(aea_local($d['sent_at'])) ?></span><?php endif; ?>
-                                        <?php if ($status === 'failed' && !empty($d['last_error'])): ?><br><span class="muted" title="<?= aea_h($d['last_error']) ?>"><?= aea_h(substr($d['last_error'], 0, 80)) ?></span><?php endif; ?>
-                                    </td>
-                                    <td>
-                                        <a class="btn btn-xs btn-primary" href="admin.php?action=appemail&amp;page=edit&amp;id=<?= (int)$d['id'] ?>"><?= $status === 'sent' ? 'Open' : 'Edit' ?></a>
-                                        <a class="btn btn-xs btn-default" href="admin.php?action=appemail&amp;page=review&amp;id=<?= (int)$d['id'] ?>">Review</a>
-                                    </td>
-                                </tr>
-                            <?php endforeach; ?>
-                            </tbody>
-                        </table>
-                    </div>
+                    <p class="muted"><?= $canSeeAll ? 'All application email drafts are shown with the email status.' : 'Your application email drafts are shown with the email status.' ?> Sent = email sent, Not sent = draft not sent yet, Failed = send error. Tick the drafts below to apply a template again or delete them. Sent emails cannot be changed or deleted.</p>
+                    <form method="post" action="admin.php?action=appemail&amp;page=drafts" id="aeaBulkForm">
+                        <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
+                        <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:0 0 12px;">
+                            <select name="template_id" id="aea_bulk_template" style="flex:0 1 320px;">
+                                <?php foreach ($allActiveTemplates as $t): ?>
+                                    <option value="<?= (int)$t['id'] ?>"><?= aea_h($t['name']) ?><?= (int)$t['is_default'] === 1 ? ' (default)' : '' ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                            <button type="submit" name="op" value="bulk_apply_template" class="btn btn-primary" onclick="return confirm('Apply this template to the selected drafts? Their subject and body will be overwritten.');">Apply Template to Selected</button>
+                            <button type="submit" name="op" value="bulk_delete" class="btn btn-danger" onclick="return confirm('Delete the selected drafts? This cannot be undone.');">Delete Selected</button>
+                        </div>
+                        <div class="scroll">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th><input type="checkbox" id="aea_select_all" title="Select all drafts" aria-label="Select all drafts"></th>
+                                        <th>Created</th>
+                                        <th>SM</th>
+                                        <th>Consultant</th>
+                                        <th>Requirement</th>
+                                        <th>To</th>
+                                        <th>From</th>
+                                        <th>Email Status</th>
+                                        <th>Action</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                <?php foreach ($drafts as $d):
+                                    $status = (string)$d['status'];
+                                    $cls = $status === 'sent' ? 'aea-sent' : ($status === 'failed' ? 'aea-failed' : 'aea-draft');
+                                    $statusLabel = $status === 'sent' ? 'Sent' : ($status === 'failed' ? 'Failed' : 'Not sent');
+                                    $cname = trim(($d['cfname'] ?? '') . ' ' . ($d['cmname'] ?? '') . ' ' . ($d['clname'] ?? ''));
+                                    $selectable = $status !== 'sent' && aea_can_edit($user, $d);
+                                ?>
+                                    <tr>
+                                        <td><?php if ($selectable): ?><input type="checkbox" name="draft_ids[]" value="<?= (int)$d['id'] ?>" class="aea-draft-check" aria-label="Select draft <?= (int)$d['id'] ?>"><?php endif; ?></td>
+                                        <td><?= aea_h(aea_local($d['created_at'])) ?></td>
+                                        <td><?= aea_h($d['sm_name'] ?? '') ?><?php if (!empty($d['creator_name']) && ($d['creator_name'] ?? '') !== ($d['sm_name'] ?? '')): ?><br><span class="muted">by <?= aea_h($d['creator_name']) ?></span><?php endif; ?></td>
+                                        <td><?= aea_h($cname) ?></td>
+                                        <td><?= aea_h($d['job_title'] ?? '') ?><?php if (!empty($d['rlocation'])): ?><br><span class="muted"><?= aea_h($d['rlocation']) ?></span><?php endif; ?></td>
+                                        <td><?= aea_h($d['to_email'] ?? '') ?></td>
+                                        <td><?= aea_h($d['from_email'] ?? '') ?></td>
+                                        <td>
+                                            <span class="aea-label <?= $cls ?>"><?= aea_h($statusLabel) ?></span>
+                                            <?php if ($status === 'sent' && !empty($d['sent_at'])): ?><br><span class="muted"><?= aea_h(aea_local($d['sent_at'])) ?></span><?php endif; ?>
+                                            <?php if ($status === 'failed' && !empty($d['last_error'])): ?><br><span class="muted" title="<?= aea_h($d['last_error']) ?>"><?= aea_h(substr($d['last_error'], 0, 80)) ?></span><?php endif; ?>
+                                        </td>
+                                        <td>
+                                            <a class="btn btn-xs btn-primary" href="admin.php?action=appemail&amp;page=edit&amp;id=<?= (int)$d['id'] ?>"><?= $status === 'sent' ? 'Open' : 'Edit' ?></a>
+                                            <a class="btn btn-xs btn-default" href="admin.php?action=appemail&amp;page=review&amp;id=<?= (int)$d['id'] ?>">Review</a>
+                                        </td>
+                                    </tr>
+                                <?php endforeach; ?>
+                                </tbody>
+                            </table>
+                        </div>
+                    </form>
+                    <script>
+                    (function(){
+                        var all = document.getElementById('aea_select_all');
+                        if (!all) return;
+                        function boxes(){ return Array.prototype.slice.call(document.querySelectorAll('.aea-draft-check')); }
+                        all.addEventListener('change', function(){ boxes().forEach(function(b){ b.checked = all.checked; }); });
+                        document.addEventListener('change', function(e){
+                            if (!e.target || !e.target.classList || !e.target.classList.contains('aea-draft-check')) return;
+                            var list = boxes();
+                            all.checked = list.length > 0 && list.every(function(b){ return b.checked; });
+                        });
+                    })();
+                    </script>
                 <?php endif; ?>
             </div>
 
