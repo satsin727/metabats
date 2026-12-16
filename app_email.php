@@ -558,6 +558,7 @@ require __DIR__ . '/includes/menu.php';
                     <div class="aea-field">
                         <label for="aea_body">Message</label>
                         <textarea class="ckeditor" name="body" id="aea_body" rows="16"><?= aea_h($draft['body'] ?? '') ?></textarea>
+                        <span class="muted">When you paste a job description here, lines with job title, location, duration, job type or end client are removed. Those fields are already in the template above.</span>
                     </div>
 
                     <div class="aea-field">
@@ -927,4 +928,97 @@ require __DIR__ . '/includes/menu.php';
         <?php endif; ?>
     </div>
 </div>
+<?php if ($page === 'edit' && $draft): ?>
+<script>
+(function () {
+  'use strict';
+  var values = <?= json_encode(array_values(array_filter([(string)($draft['job_title'] ?? ''), (string)($draft['rlocation'] ?? ''), (string)($draft['rduration'] ?? '')], static function ($v) { return trim($v) !== ''; })), JSON_UNESCAPED_UNICODE | JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT) ?>;
+  var normKey = function (s) { return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim(); };
+  var valueSet = {};
+  values.forEach(function (v) { var k = normKey(v); if (k.length > 1) valueSet[k] = true; });
+  var META_RE = /^(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)\s*[:：\-–—]\s*(.*)$/i;
+  function isValueLine(s) { return !!valueSet[normKey(s)]; }
+  function cleanLines(lines) {
+    var out = [], skip = false;
+    for (var i = 0; i < lines.length; i++) {
+      var line = String(lines[i] || '').replace(/[\u00a0\u200b]/g, ' ').replace(/[ \t]+/g, ' ').trim();
+      if (skip) { if (line === '') continue; skip = false; continue; }
+      if (line === '') { if (out.length && out[out.length - 1] !== '') out.push(''); continue; }
+      var m = line.match(META_RE);
+      if (m) { if (m[1] === '') skip = true; continue; }
+      if (/^(?:job\s*)?description\s*[:：\-–—]?\s*$/i.test(line)) continue;
+      var p = line.match(/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/i);
+      if (p) line = p[1].trim();
+      if (isValueLine(line)) continue;
+      if (/^[\-–—_=*]{3,}$/.test(line)) continue;
+      out.push(line);
+    }
+    while (out.length && out[out.length - 1] === '') out.pop();
+    return out.join('\n');
+  }
+  function cleanText(t) { return cleanLines(String(t || '').replace(/\r\n?/g, '\n').split('\n')); }
+  function cleanHtml(html) {
+    var d = document.createElement('div');
+    d.innerHTML = html;
+    var blocks = d.querySelectorAll('p,div,h1,h2,h3,h4,h5,h6,li');
+    var list = Array.prototype.slice.call(blocks).filter(function (el) {
+      return !el.querySelector('p,div,h1,h2,h3,h4,h5,h6,li');
+    });
+    var skip = false;
+    list.forEach(function (el) {
+      var txt = String(el.textContent || '').replace(/[\u00a0\u200b\s]+/g, ' ').trim();
+      if (txt === '') return;
+      if (skip) { skip = false; el.parentNode.removeChild(el); return; }
+      var m = txt.match(META_RE);
+      if (m) { if (m[1] === '') skip = true; el.parentNode.removeChild(el); return; }
+      if (/^(?:job\s*)?description\s*[:：\-–—]?\s*$/i.test(txt)) { el.parentNode.removeChild(el); return; }
+      var p = txt.match(/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/i);
+      if (p) { el.textContent = p[1].trim(); return; }
+      if (isValueLine(txt)) { el.parentNode.removeChild(el); return; }
+    });
+    return d.innerHTML;
+  }
+  var ta = document.getElementById('aea_body');
+  if (ta) {
+    ta.addEventListener('paste', function (e) {
+      var cd = e.clipboardData || window.clipboardData;
+      if (!cd) return;
+      var text = cd.getData('text/plain') || '';
+      if (!text) return;
+      var cleaned = cleanText(text);
+      if (cleaned === '') { e.preventDefault(); return; }
+      if (cleaned === text.replace(/\r\n?/g, '\n').trim()) return;
+      e.preventDefault();
+      var start = ta.selectionStart, end = ta.selectionEnd;
+      if (typeof start === 'number') {
+        ta.value = ta.value.slice(0, start) + cleaned + ta.value.slice(end);
+        ta.selectionStart = ta.selectionEnd = start + cleaned.length;
+      } else {
+        document.execCommand('insertText', false, cleaned);
+      }
+      ta.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  function hookEditor(ed) {
+    if (!ed || ed.__aeaPasteClean) return;
+    ed.__aeaPasteClean = true;
+    ed.on('paste', function (ev) {
+      var data = ev.data || {};
+      if (!data.dataValue) return;
+      if (data.type === 'html') data.dataValue = cleanHtml(data.dataValue);
+      else data.dataValue = cleanText(data.dataValue);
+    });
+  }
+  function initEditor() {
+    if (!window.CKEDITOR) return;
+    if (CKEDITOR.instances && CKEDITOR.instances.aea_body) hookEditor(CKEDITOR.instances.aea_body);
+    CKEDITOR.on('instanceReady', function (ev) {
+      if (ev.editor && ev.editor.name === 'aea_body') hookEditor(ev.editor);
+    });
+  }
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', initEditor);
+  else initEditor();
+})();
+</script>
+<?php endif; ?>
 <?php require __DIR__ . '/includes/footer.php'; ?>

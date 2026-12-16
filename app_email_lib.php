@@ -306,63 +306,101 @@ function aea_clean_html(string $html): string {
     return trim((string)$html);
 }
 
-/** Drop leading lines that repeat fields already shown in the email (title, location, duration, type). */
-function aea_strip_jd_meta(string $text): string {
-    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
-    $out = [];
-    $inHead = true;
-    $skipNext = false;
-    foreach (preg_split('/\r\n|\r|\n/', $text) as $line) {
-        $trim = trim($line);
-        if ($skipNext) { $skipNext = false; continue; }
-        if ($inHead) {
-            if ($trim === '') continue;
-            if (preg_match('/^' . $label . '\s*[:：\-–—]\s*$/iu', $trim)) { $skipNext = true; continue; }
-            if (preg_match('/^' . $label . '\s*[:：\-–—]/iu', $trim)) continue;
-            if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]?\s*$/iu', $trim)) continue;
-            if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $trim, $m)) $line = $m[1];
-            $inHead = false;
-        }
-        $out[] = rtrim((string)$line);
+/** Build the lookup map of field values already shown in the email header. */
+function aea_meta_value_map(array $values): array {
+    $map = [];
+    foreach ($values as $v) {
+        $k = strtolower(trim((string)preg_replace('/[^a-z0-9]+/i', ' ', (string)$v)));
+        if (strlen($k) > 1) $map[$k] = true;
     }
-    return trim(implode("\n", $out));
+    return $map;
 }
 
-/** Remove leading metadata paragraphs and a lone "Job Description" label from an HTML description. */
-function aea_strip_jd_meta_html(string $html): string {
-    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
-    $head = true;
+/** True when a line is only one of the values already shown in the template header. */
+function aea_line_is_meta_value(string $line, array $valueMap): bool {
+    if (!$valueMap) return false;
+    $norm = strtolower(trim((string)preg_replace('/[^a-z0-9]+/i', ' ', $line)));
+    return $norm !== '' && isset($valueMap[$norm]);
+}
+
+/** Drop lines that repeat fields already shown in the email (title, location, duration, type). */
+function aea_strip_jd_meta(string $text, array $values = []): string {
+    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
+    $valueMap = aea_meta_value_map($values);
+    $out = [];
     $skipNext = false;
-    $out = preg_replace_callback('~<(p|div|h[1-6])\b[^>]*>(.*?)</\1>\s*~is', static function ($m) use (&$head, &$skipNext, $label) {
-        if (!$head) return $m[0];
+    foreach (preg_split('/\r\n|\r|\n/', $text) as $line) {
+        $raw = str_replace(["\xC2\xA0", "\xE2\x80\x8B"], ' ', (string)$line);
+        $trim = trim($raw);
+        if ($skipNext) {
+            if ($trim === '') continue;
+            $skipNext = false;
+            continue;
+        }
+        if ($trim === '') { $out[] = ''; continue; }
+        if (preg_match('/^' . $label . '\s*[:：\-–—]\s*$/iu', $trim)) { $skipNext = true; continue; }
+        if (preg_match('/^' . $label . '\s*[:：\-–—]/iu', $trim)) continue;
+        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]?\s*$/iu', $trim)) continue;
+        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $trim, $m)) {
+            $trim = trim($m[1]);
+            $raw = $trim;
+        }
+        if (aea_line_is_meta_value($trim, $valueMap)) continue;
+        if (preg_match('/^[\-–—_=*]{3,}$/u', $trim)) continue;
+        $out[] = rtrim($raw);
+    }
+    $text = (string)preg_replace("/\n{3,}/", "\n\n", implode("\n", $out));
+    return trim($text);
+}
+
+/** Remove metadata paragraphs and a lone "Job Description" label from an HTML description. */
+function aea_strip_jd_meta_html(string $html, array $values = []): string {
+    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
+    $valueMap = aea_meta_value_map($values);
+    $skipNext = false;
+    $clean = static function ($m) use (&$skipNext, $label, $valueMap) {
         $txt = trim(html_entity_decode(strip_tags($m[2]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
-        if ($txt === '') return '';
+        $txt = trim((string)preg_replace('/[\x{00A0}\x{200B}\s]+/u', ' ', $txt));
+        if ($txt === '') return $skipNext ? '' : $m[0];
         if ($skipNext) { $skipNext = false; return ''; }
         if (preg_match('/^' . $label . '\s*[:：\-–—]\s*$/iu', $txt)) { $skipNext = true; return ''; }
         if (preg_match('/^' . $label . '\s*[:：\-–—]/iu', $txt)) return '';
         if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]?\s*$/iu', $txt)) return '';
         if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $txt, $mm)) {
-            $head = false;
-            return '<p>' . htmlspecialchars($mm[1], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</p>' . "\n";
+            return '<' . $m[1] . '>' . htmlspecialchars($mm[1], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</' . $m[1] . '>' . "\n";
         }
-        $head = false;
+        if (aea_line_is_meta_value($txt, $valueMap)) return '';
+        if (preg_match('/^[\-–—_=*]{3,}$/u', $txt)) return '';
         return $m[0];
-    }, $html);
-    return (string)$out;
+    };
+    $out = preg_replace_callback('~<(p|h[1-6]|li)\b[^>]*>(.*?)</\1>\s*~is', $clean, $html);
+    // Divs that hold only inline content (no nested blocks).
+    $out = preg_replace_callback('~<div\b[^>]*>((?:(?!<(?:p|div|h[1-6]|li|ul|ol|table)\b).)*?)</div>\s*~is', static function ($m) use ($clean) {
+        $res = $clean(['1' => 'p', '2' => $m[1]]);
+        return $res === '' ? '' : $m[0];
+    }, (string)$out);
+    return trim((string)$out);
 }
 
 /** Format a job description as clean, readable HTML for the email body. */
-function aea_job_description_html(string $raw): string {
+function aea_job_description_html(string $raw, array $values = []): string {
     $raw = aea_clean_html($raw);
     if ($raw === '') return '';
     $wrapStart = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#222222;">';
-    // Rich text description from the editor: keep the markup, add a clean wrapper.
-    if (preg_match('~<(?:p|div|ul|ol|li|br|h[1-6]|table|strong|b|em)\b~i', $raw)) {
-        return $wrapStart . aea_strip_jd_meta_html($raw) . '</div>';
+    // Rich text description with block tags: keep the markup, add a clean wrapper.
+    if (preg_match('~<(?:p|div|ul|ol|li|h[1-6]|table)\b~i', $raw)) {
+        $body = trim(aea_strip_jd_meta_html($raw, $values));
+        return $body === '' ? '' : $wrapStart . $body . '</div>';
     }
-    $text = html_entity_decode($raw, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    // Inline-only HTML (for example <br> separated text): convert to plain lines first.
+    $text = $raw;
+    if (preg_match('~<(?:br|strong|b|em|span|a)\b~i', $text)) {
+        $text = preg_replace('~<br\s*/?>~i', "\n", $text);
+        $text = strip_tags((string)$text);
+    }
+    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
     $text = str_replace(["\xC2\xA0", "\xE2\x80\x8B", "\r\n", "\r"], [' ', '', "\n", "\n"], $text);
-    $text = aea_strip_jd_meta($text);
+    $text = aea_strip_jd_meta($text, $values);
     if ($text === '') return '';
     $html = '';
     $inList = false;
@@ -447,7 +485,7 @@ function aea_placeholders(array $ctx, bool $html): array {
     } else {
         $endLine = $html ? '<p><strong>End Client:</strong> ' . $e($endClient) . '</p>' : 'End Client: ' . $endClient;
     }
-    $jdHtml = aea_job_description_html((string)($ctx['rdesc'] ?? ''));
+    $jdHtml = aea_job_description_html((string)($ctx['rdesc'] ?? ''), [(string)($ctx['job_title'] ?? ''), (string)($ctx['rlocation'] ?? ''), (string)($ctx['rduration'] ?? ''), $jobType, $endClient]);
     $jdValue = $html ? $jdHtml : aea_html_to_text($jdHtml);
     return [
         '{{req_id}}'           => $e((string)($ctx['reqid'] ?? '')),
