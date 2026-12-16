@@ -308,16 +308,19 @@ function aea_clean_html(string $html): string {
 
 /** Drop leading lines that repeat fields already shown in the email (title, location, duration, type). */
 function aea_strip_jd_meta(string $text): string {
-    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
+    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
     $out = [];
     $inHead = true;
+    $skipNext = false;
     foreach (preg_split('/\r\n|\r|\n/', $text) as $line) {
         $trim = trim($line);
+        if ($skipNext) { $skipNext = false; continue; }
         if ($inHead) {
             if ($trim === '') continue;
-            if (preg_match('/^' . $label . '\s*[:\-]/i', $trim)) continue;
-            if (preg_match('/^(?:job\s*)?description\s*[:\-]?\s*$/i', $trim)) continue;
-            if (preg_match('/^(?:job\s*)?description\s*[:\-]\s*(.+)$/i', $trim, $m)) $line = $m[1];
+            if (preg_match('/^' . $label . '\s*[:：\-–—]\s*$/iu', $trim)) { $skipNext = true; continue; }
+            if (preg_match('/^' . $label . '\s*[:：\-–—]/iu', $trim)) continue;
+            if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]?\s*$/iu', $trim)) continue;
+            if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $trim, $m)) $line = $m[1];
             $inHead = false;
         }
         $out[] = rtrim((string)$line);
@@ -327,15 +330,18 @@ function aea_strip_jd_meta(string $text): string {
 
 /** Remove leading metadata paragraphs and a lone "Job Description" label from an HTML description. */
 function aea_strip_jd_meta_html(string $html): string {
-    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
+    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
     $head = true;
-    $out = preg_replace_callback('~<(p|div|h[1-6])\b[^>]*>(.*?)</\1>\s*~is', static function ($m) use (&$head, $label) {
+    $skipNext = false;
+    $out = preg_replace_callback('~<(p|div|h[1-6])\b[^>]*>(.*?)</\1>\s*~is', static function ($m) use (&$head, &$skipNext, $label) {
         if (!$head) return $m[0];
         $txt = trim(html_entity_decode(strip_tags($m[2]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
         if ($txt === '') return '';
-        if (preg_match('/^' . $label . '\s*[:\-]/i', $txt)) return '';
-        if (preg_match('/^(?:job\s*)?description\s*[:\-]?\s*$/i', $txt)) return '';
-        if (preg_match('/^(?:job\s*)?description\s*[:\-]\s*(.+)$/i', $txt, $mm)) {
+        if ($skipNext) { $skipNext = false; return ''; }
+        if (preg_match('/^' . $label . '\s*[:：\-–—]\s*$/iu', $txt)) { $skipNext = true; return ''; }
+        if (preg_match('/^' . $label . '\s*[:：\-–—]/iu', $txt)) return '';
+        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]?\s*$/iu', $txt)) return '';
+        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $txt, $mm)) {
             $head = false;
             return '<p>' . htmlspecialchars($mm[1], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</p>' . "\n";
         }
@@ -359,34 +365,26 @@ function aea_job_description_html(string $raw): string {
     $text = aea_strip_jd_meta($text);
     if ($text === '') return '';
     $html = '';
-    $para = [];
     $inList = false;
-    $flushPara = static function () use (&$html, &$para) {
-        if (!$para) return;
-        $html .= '<p style="margin:0 0 10px 0;">' . implode('<br />', $para) . '</p>';
-        $para = [];
-    };
     $closeList = static function () use (&$html, &$inList) {
         if ($inList) { $html .= '</ul>'; $inList = false; }
     };
     foreach (explode("\n", $text) as $line) {
         $line = trim((string)preg_replace('/[ \t]+/u', ' ', $line));
-        if ($line === '') { $flushPara(); $closeList(); continue; }
+        if ($line === '') { $closeList(); continue; }
         if (preg_match('/^(?:[-*\x{2022}\x{25CF}\x{25AA}\x{25E6}\x{2013}\x{2014}])\s+(.+)$/u', $line, $m)) {
-            $flushPara();
             if (!$inList) { $html .= '<ul style="margin:0 0 10px 0;padding-left:20px;">'; $inList = true; }
             $html .= '<li style="margin:0 0 4px 0;">' . aea_h($m[1]) . '</li>';
             continue;
         }
         $closeList();
         if (preg_match('/^([A-Za-z][A-Za-z &\/()\-]{2,48}):$/', $line, $m)) {
-            $flushPara();
             $html .= '<p style="margin:12px 0 6px 0;"><strong>' . aea_h($m[1]) . '</strong></p>';
             continue;
         }
-        $para[] = aea_h($line);
+        // Each description line is its own paragraph, so no lines run together.
+        $html .= '<p style="margin:0 0 8px 0;">' . aea_h($line) . '</p>';
     }
-    $flushPara();
     $closeList();
     return $html === '' ? '' : $wrapStart . $html . '</div>';
 }
@@ -477,6 +475,9 @@ function aea_render_template(array $tpl, array $ctx): array {
     if (function_exists('mb_substr')) $subject = mb_substr($subject, 0, 255);
     else $subject = substr($subject, 0, 255);
     $body = strtr((string)$tpl['body'], aea_placeholders($ctx, true));
+    // The editor may wrap the placeholder in a paragraph. Remove that wrapper so
+    // the description block is valid HTML inside email clients.
+    $body = (string)preg_replace('~<p\b[^>]*>(?:\s|&nbsp;)*(<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1\.6;color:#222222;">.*?</div>)(?:\s|&nbsp;)*</p>~is', '$1', $body);
     // Remove a lone "Job Description:" heading above the description.
     $body = (string)preg_replace('~<p\b[^>]*>\s*(?:<strong>|<b>)?\s*Job\s*Description\s*:?\s*(?:</strong>|</b>)?\s*</p>\s*~i', '', $body);
     return [$subject, aea_clean_html($body)];

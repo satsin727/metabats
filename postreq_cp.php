@@ -191,14 +191,20 @@ require('includes/menu.php');
   // (title, location, duration, type) and the "Job Description" label, keep the
   // author's line breaks, and make bullets and section headings uniform.
   function cleanJobDescription(lines){
-    var meta=/^\s*(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)\s*[:\-]/i;
-    var cleaned=[];
+    var meta=/^\s*(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)\s*[:：\-–—]\s*(.*)$/i;
+    var cleaned=[], skipValue=false;
     for(var i=0;i<lines.length;i++){
       var line=(lines[i]||'').replace(/[\u00a0\u200b]/g,' ').replace(/[ \t]+/g,' ').trim();
-      if(!line)continue;
-      if(meta.test(line))continue;
-      if(/^(?:job\s*)?description\s*[:\-]?\s*$/i.test(line))continue;
-      var pref=line.match(/^(?:job\s*)?description\s*[:\-]\s*(.+)$/i);
+      if(!line){ if(cleaned.length&&cleaned[cleaned.length-1]!=='')cleaned.push(''); skipValue=false; continue; }
+      var m=line.match(meta);
+      if(m){
+        // "Location:" alone on a line: drop the value on the next line too.
+        skipValue=(m[1]==='');
+        continue;
+      }
+      if(skipValue){ skipValue=false; continue; }
+      if(/^(?:job\s*)?description\s*[:：\-–—]?\s*$/i.test(line))continue;
+      var pref=line.match(/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/i);
       if(pref)line=pref[1].trim();
       if(/^[•●▪◦*]\s+/.test(line)||/^[–—]\s+/.test(line))line='- '+line.replace(/^[•●▪◦*–—]+\s+/,'');
       cleaned.push(line);
@@ -206,7 +212,8 @@ require('includes/menu.php');
     var out=[];
     for(var k=0;k<cleaned.length;k++){
       var ln=cleaned[k], prev=out.length?out[out.length-1]:'';
-      if(prev!==''&&((/:$/.test(ln)&&ln.length<=60&&!/^- /.test(ln))||(/^- /.test(ln)&&!/^- /.test(prev)&&!/:$/.test(prev))))out.push('');
+      if(ln&&prev!==''&&((/:$/.test(ln)&&ln.length<=60&&!/^- /.test(ln))||(/^- /.test(ln)&&!/^- /.test(prev)&&!/:$/.test(prev))))out.push('');
+      if(ln===' '||ln==='')continue;
       out.push(ln);
     }
     return out.join('\n').replace(/\n{3,}/g,'\n\n').trim();
@@ -214,13 +221,18 @@ require('includes/menu.php');
   function removeMetaValues(text, values){
     var set=[];
     (values||[]).forEach(function(v){
-      var key=(v||'').toLowerCase().replace(/^\s*[^a-z0-9]+/,'').replace(/[^a-z0-9]+/g,' ').trim();
+      var key=(v||'').toLowerCase().replace(/[^a-z0-9]+/g,' ').trim();
       if(key.length>1)set.push(key);
     });
     if(!text||!set.length)return text;
     return text.split('\n').filter(function(line){
-      var key=line.toLowerCase().replace(/^\s*[-•*]+\s*/,'').replace(/[^a-z0-9]+/g,' ').trim();
-      return !key||set.indexOf(key)<0;
+      if(!line.trim())return true;
+      var key=line.toLowerCase().replace(/^[-•*\s]+/,'').replace(/[^a-z0-9]+/g,' ').trim();
+      for(var i=0;i<set.length;i++){
+        if(key===set[i])return false;
+        if(key.indexOf(set[i]+' ')===0&&key.length-set[i].length<=28)return false;
+      }
+      return true;
     }).join('\n').replace(/\n{3,}/g,'\n\n').trim();
   }
   function detect(){
