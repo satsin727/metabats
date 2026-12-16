@@ -1,0 +1,826 @@
+<?php
+/*
+ * Application Email Automation (AEA) - library.
+ * Independent from email_distribution*.php / email_lib.php.
+ *
+ * When an SM adds an application to a requirement, a draft is created:
+ *   To   = consultant marketing email (consultants.cm_email)
+ *   CC   = default CC group defined in Application Emails > Settings
+ *   BCC  = email of the SM who added the application (users.email)
+ * The draft is sent later through the Gmail API with OAuth tokens
+ * (access token + refresh token) stored per user and Gmail address in `aea_tokens`.
+ *
+ * Tables: aea_settings, aea_tokens, aea_templates, aea_drafts, aea_attachments.
+ */
+if (defined('AEA_LIB_LOADED')) { return; }
+define('AEA_LIB_LOADED', true);
+require_once __DIR__ . '/config.php';
+
+/* ---------------------------------------------------------------- database */
+
+function aea_db(): PDO {
+    static $db = null;
+    if ($db === null) {
+        $db = new PDO(DB_DSN, DB_USERNAME, DB_PASSWORD, [
+            PDO::ATTR_ERRMODE            => PDO::ERRMODE_EXCEPTION,
+            PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+        ]);
+        $db->exec('SET NAMES utf8mb4');
+    }
+    return $db;
+}
+
+function aea_h($v): string {
+    return htmlspecialchars((string)$v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+}
+
+function aea_now(): string { return gmdate('Y-m-d H:i:s'); }
+
+function aea_local(?string $utc, string $fmt = 'm/d/Y g:i A'): string {
+    if ($utc === null || $utc === '') return '';
+    $t = strtotime($utc . ' UTC');
+    return $t ? date($fmt, $t) : (string)$utc;
+}
+
+/* ------------------------------------------------------------------- login */
+
+function aea_current_user(): array {
+    if (empty($_SESSION['id']) || empty($_SESSION['username'])) {
+        header('Location: admin.php');
+        exit;
+    }
+    $q = aea_db()->prepare('SELECT uid, name, email, level, sess, status FROM users WHERE uid = ? LIMIT 1');
+    $q->execute([(int)$_SESSION['id']]);
+    $u = $q->fetch();
+    if (!$u || (string)$u['sess'] !== (string)$_SESSION['username'] || (int)$u['status'] !== 1) {
+        echo "<script>alert('Not Authorised to view this page, Not a valid session. Please Log-in again.');window.location.href='login.php';</script>";
+        exit;
+    }
+    return $u;
+}
+
+function aea_csrf(): string {
+    if (empty($_SESSION['aea_csrf'])) $_SESSION['aea_csrf'] = bin2hex(random_bytes(24));
+    return $_SESSION['aea_csrf'];
+}
+
+function aea_verify_csrf(): void {
+    if (!hash_equals(aea_csrf(), (string)($_POST['csrf'] ?? ''))) {
+        throw new RuntimeException('Security token expired. Reload the page and try again.');
+    }
+}
+
+function aea_redirect(string $page, string $notice = '', string $err = '', int $id = 0): void {
+    $q = ['action' => 'appemail', 'page' => $page];
+    if ($id > 0) $q['id'] = $id;
+    if ($notice !== '') $q['notice'] = $notice;
+    if ($err !== '') $q['err'] = $err;
+    header('Location: admin.php?' . http_build_query($q));
+    exit;
+}
+
+/* --------------------------------------------------------------- encryption */
+
+function aea_key(): string {
+    $key = getenv('EMAIL_SECRET_KEY');
+    $bytes = $key ? base64_decode($key, true) : false;
+    if ($bytes === false || strlen($bytes) !== 32) {
+        throw new RuntimeException('EMAIL_SECRET_KEY must be a base64-encoded 32-byte key in config.php');
+    }
+    return $bytes;
+}
+
+function aea_encrypt(?string $value): ?string {
+    if ($value === null || $value === '') return null;
+    $iv = random_bytes(12);
+    $tag = '';
+    $cipher = openssl_encrypt($value, 'aes-256-gcm', aea_key(), OPENSSL_RAW_DATA, $iv, $tag);
+    if ($cipher === false) throw new RuntimeException('Encryption failed');
+    return base64_encode($iv . $tag . $cipher);
+}
+
+function aea_decrypt(?string $value): string {
+    if ($value === null || $value === '') return '';
+    $raw = base64_decode($value, true);
+    if ($raw === false || strlen($raw) < 29) throw new RuntimeException('Invalid stored secret');
+    $plain = openssl_decrypt(substr($raw, 28), 'aes-256-gcm', aea_key(), OPENSSL_RAW_DATA, substr($raw, 0, 12), substr($raw, 12, 16));
+    if ($plain === false) throw new RuntimeException('Could not decrypt stored secret');
+    return $plain;
+}
+
+/* ------------------------------------------------------------------- schema */
+
+function aea_schema(): void {
+    static $done = false;
+    if ($done) return;
+    $done = true;
+    $db = aea_db();
+    $tables = [
+        "CREATE TABLE IF NOT EXISTS aea_settings (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            cc_emails TEXT NULL,
+            default_template_id INT NOT NULL DEFAULT 0,
+            google_client_id VARCHAR(255) NOT NULL DEFAULT '',
+            google_client_secret_enc TEXT NULL,
+            updated_by INT NULL,
+            updated_at DATETIME NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        "CREATE TABLE IF NOT EXISTS aea_tokens (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            user_id INT NOT NULL,
+            email VARCHAR(254) NOT NULL,
+            access_token_enc TEXT NULL,
+            refresh_token_enc TEXT NULL,
+            expires_at DATETIME NULL,
+            scope VARCHAR(500) NULL,
+            active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at DATETIME NULL,
+            updated_at DATETIME NULL,
+            UNIQUE KEY uq_aea_user_email (user_id, email),
+            KEY idx_aea_email (email)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        "CREATE TABLE IF NOT EXISTS aea_templates (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            name VARCHAR(150) NOT NULL,
+            subject VARCHAR(255) NOT NULL,
+            body MEDIUMTEXT NOT NULL,
+            is_default TINYINT(1) NOT NULL DEFAULT 0,
+            active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at DATETIME NULL,
+            updated_at DATETIME NULL
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        "CREATE TABLE IF NOT EXISTS aea_drafts (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            app_id INT NOT NULL DEFAULT 0,
+            reqid BIGINT NOT NULL DEFAULT 0,
+            consultant_id INT NOT NULL DEFAULT 0,
+            sm_uid INT NOT NULL DEFAULT 0,
+            created_by INT NOT NULL DEFAULT 0,
+            from_email VARCHAR(254) NOT NULL DEFAULT '',
+            to_email VARCHAR(254) NOT NULL DEFAULT '',
+            cc_emails TEXT NULL,
+            bcc_emails TEXT NULL,
+            subject VARCHAR(255) NOT NULL DEFAULT '',
+            body MEDIUMTEXT NULL,
+            template_id INT NOT NULL DEFAULT 0,
+            status VARCHAR(20) NOT NULL DEFAULT 'draft',
+            sent_at DATETIME NULL,
+            gmail_message_id VARCHAR(100) NULL,
+            gmail_thread_id VARCHAR(100) NULL,
+            last_error TEXT NULL,
+            created_at DATETIME NULL,
+            updated_at DATETIME NULL,
+            KEY idx_aea_app (app_id),
+            KEY idx_aea_status (status)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        "CREATE TABLE IF NOT EXISTS aea_attachments (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            draft_id INT NOT NULL,
+            file_name VARCHAR(255) NOT NULL,
+            stored_path VARCHAR(500) NOT NULL,
+            mime_type VARCHAR(120) NOT NULL DEFAULT 'application/octet-stream',
+            size_bytes BIGINT NOT NULL DEFAULT 0,
+            source VARCHAR(20) NOT NULL DEFAULT 'upload',
+            created_at DATETIME NULL,
+            KEY idx_aea_draft (draft_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+    ];
+    foreach ($tables as $sql) {
+        try { $db->exec($sql); }
+        catch (Throwable $e) { error_log('aea_schema: ' . $e->getMessage()); }
+    }
+    try {
+        if ((int)$db->query('SELECT COUNT(*) FROM aea_settings')->fetchColumn() === 0) {
+            $db->exec("INSERT INTO aea_settings (id, cc_emails, default_template_id) VALUES (1, '', 0)");
+        }
+        if ((int)$db->query('SELECT COUNT(*) FROM aea_templates')->fetchColumn() === 0) {
+            $subject = '{{job_title}} | {{location}} | {{job_type}}';
+            $body = '<p>Hello,</p>'
+                . '<p>Please share suitable consultants for the requirement below.</p>'
+                . '<p><strong>Job Title:</strong> {{job_title}}<br />'
+                . '<strong>Location:</strong> {{location}}<br />'
+                . '<strong>Duration:</strong> {{duration}}<br />'
+                . '<strong>Job Type:</strong> {{job_type}}</p>'
+                . '{{end_client_line}}'
+                . '<p><strong>Job Description:</strong></p>'
+                . '{{job_description}}'
+                . '<p>Thanks &amp; Regards,<br />{{sm_name}}<br />Metahorizon<br />{{sm_email}}</p>';
+            $now = aea_now();
+            $db->prepare('INSERT INTO aea_templates (name, subject, body, is_default, active, created_at, updated_at) VALUES (?,?,?,1,1,?,?)')
+               ->execute(['C2C Requirement', $subject, $body, $now, $now]);
+            $tid = (int)$db->lastInsertId();
+            $db->prepare('UPDATE aea_settings SET default_template_id = ? WHERE id = 1 AND (default_template_id = 0 OR default_template_id IS NULL)')
+               ->execute([$tid]);
+        }
+    } catch (Throwable $e) {
+        error_log('aea_schema seed: ' . $e->getMessage());
+    }
+}
+
+/* ----------------------------------------------------------------- settings */
+
+function aea_settings(): array {
+    $row = aea_db()->query('SELECT * FROM aea_settings WHERE id = 1')->fetch();
+    if (!$row) {
+        aea_db()->exec("INSERT INTO aea_settings (id, cc_emails, default_template_id) VALUES (1, '', 0)");
+        $row = aea_db()->query('SELECT * FROM aea_settings WHERE id = 1')->fetch();
+    }
+    return $row ?: [];
+}
+
+function aea_default_template(int $preferredId = 0): ?array {
+    $db = aea_db();
+    if ($preferredId > 0) {
+        $q = $db->prepare('SELECT * FROM aea_templates WHERE id = ? AND active = 1');
+        $q->execute([$preferredId]);
+        $row = $q->fetch();
+        if ($row) return $row;
+    }
+    $row = $db->query('SELECT * FROM aea_templates WHERE active = 1 ORDER BY is_default DESC, id ASC LIMIT 1')->fetch();
+    return $row ?: null;
+}
+
+/* ------------------------------------------------------------- email fields */
+
+function aea_parse_emails($raw, string $label): string {
+    $out = [];
+    foreach (preg_split('/[,;\r\n]+/', (string)$raw) as $v) {
+        $v = trim($v);
+        if ($v === '') continue;
+        if (!filter_var($v, FILTER_VALIDATE_EMAIL) || strlen($v) > 254) {
+            throw new RuntimeException('Invalid email address in ' . $label . ': ' . $v);
+        }
+        $out[strtolower($v)] = $v;
+    }
+    return implode(', ', array_values($out));
+}
+
+/* --------------------------------------------------------------- text utils */
+
+function aea_clean_html(string $html): string {
+    $html = preg_replace('~<\s*(script|style|iframe|object|embed|form|meta|link)\b[^>]*>.*?<\s*/\s*\1\s*>~is', '', $html);
+    $html = preg_replace('~<\s*(script|style|iframe|object|embed|form|meta|link)\b[^>]*/?>~i', '', (string)$html);
+    $html = preg_replace('/\son[a-z]+\s*=\s*("[^"]*"|\'[^\']*\'|[^\s>]+)/i', '', (string)$html);
+    $html = preg_replace('/\s(href|src)\s*=\s*(["\'])\s*javascript:[^"\']*\2/i', '', (string)$html);
+    return trim((string)$html);
+}
+
+function aea_html_to_text(string $html): string {
+    $html = preg_replace('~<br\s*/?>~i', "\n", $html);
+    $html = preg_replace('~</(?:p|div|li|tr|h[1-6])\s*>~i', "\n", (string)$html);
+    $html = preg_replace('~<li\b[^>]*>~i', '- ', (string)$html);
+    $text = strip_tags((string)$html);
+    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $text = str_replace("\xC2\xA0", ' ', $text);
+    $text = str_replace(["\r\n", "\r"], "\n", $text);
+    $lines = array_map(static function ($l) { return trim(preg_replace('/[ \t]+/u', ' ', $l)); }, explode("\n", $text));
+    $text = preg_replace('/\n{3,}/', "\n\n", implode("\n", $lines));
+    return trim((string)$text);
+}
+
+function aea_jobtype_label($jobtype): string {
+    switch ((int)$jobtype) {
+        case 1: return 'Contract';
+        case 2: return 'Contract to Hire';
+        case 3: return 'W2';
+        case 4: return 'FTE';
+        default: return '';
+    }
+}
+
+/* ---------------------------------------------------- application + places */
+
+function aea_draft_context(int $appId): ?array {
+    $q = aea_db()->prepare("SELECT a.app_id, a.uid AS sm_uid, a.reqid, a.consultant_id, a.appdate,
+            r.job_title, r.rlocation, r.rduration, r.jobtype, r.emp_type, r.rend_client, r.cid AS client_id,
+            c.cfname, c.cmname, c.clname, c.cm_email, c.co_email, c.resume, c.skill,
+            u.name AS sm_name, u.email AS sm_email,
+            cl.companyname, cl.remail AS client_email,
+            (SELECT j.rdesc FROM jd j WHERE j.reqid = a.reqid ORDER BY j.jd_id DESC LIMIT 1) AS rdesc,
+            (SELECT sk.skillname FROM skill sk WHERE sk.sid = r.skillid LIMIT 1) AS skillname
+        FROM app_data a
+        JOIN req r ON r.reqid = a.reqid
+        LEFT JOIN consultants c ON c.cid = a.consultant_id
+        LEFT JOIN users u ON u.uid = a.uid
+        LEFT JOIN clients cl ON cl.cid = r.cid
+        WHERE a.app_id = ? LIMIT 1");
+    $q->execute([$appId]);
+    $row = $q->fetch();
+    return $row ?: null;
+}
+
+function aea_placeholders(array $ctx, bool $html): array {
+    $e = static function ($v) use ($html): string {
+        $v = (string)$v;
+        return $html ? htmlspecialchars($v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : $v;
+    };
+    $name = trim(preg_replace('/\s+/', ' ', trim(($ctx['cfname'] ?? '') . ' ' . ($ctx['cmname'] ?? '') . ' ' . ($ctx['clname'] ?? ''))));
+    $jobType = aea_jobtype_label($ctx['jobtype'] ?? 0);
+    if ($jobType === '') $jobType = (string)($ctx['emp_type'] ?? '');
+    $endClient = trim((string)($ctx['rend_client'] ?? ''));
+    if ($endClient === '') {
+        $endLine = '';
+    } else {
+        $endLine = $html ? '<p><strong>End Client:</strong> ' . $e($endClient) . '</p>' : 'End Client: ' . $endClient;
+    }
+    $jdHtml = aea_clean_html((string)($ctx['rdesc'] ?? ''));
+    $jdValue = $html ? $jdHtml : aea_html_to_text($jdHtml);
+    return [
+        '{{req_id}}'           => $e((string)($ctx['reqid'] ?? '')),
+        '{{job_title}}'        => $e((string)($ctx['job_title'] ?? '')),
+        '{{location}}'         => $e((string)($ctx['rlocation'] ?? '')),
+        '{{duration}}'         => $e((string)($ctx['rduration'] ?? '')),
+        '{{job_type}}'         => $e($jobType),
+        '{{emp_type}}'         => $e((string)($ctx['emp_type'] ?? '')),
+        '{{job_description}}'  => $jdValue,
+        '{{end_client}}'       => $e($endClient),
+        '{{end_client_line}}'  => $endLine,
+        '{{client}}'           => $e((string)($ctx['companyname'] ?? '')),
+        '{{skill}}'            => $e((string)($ctx['skillname'] ?? '')),
+        '{{consultant_name}}'  => $e($name),
+        '{{consultant_email}}' => $e((string)($ctx['cm_email'] ?? '')),
+        '{{sm_name}}'          => $e((string)($ctx['sm_name'] ?? '')),
+        '{{sm_email}}'         => $e((string)($ctx['sm_email'] ?? '')),
+        '{{date}}'             => $e(date('m/d/Y')),
+    ];
+}
+
+function aea_render_template(array $tpl, array $ctx): array {
+    $subject = strtr((string)$tpl['subject'], aea_placeholders($ctx, false));
+    $subject = trim(preg_replace('/\s+/', ' ', $subject));
+    if (function_exists('mb_substr')) $subject = mb_substr($subject, 0, 255);
+    else $subject = substr($subject, 0, 255);
+    $body = strtr((string)$tpl['body'], aea_placeholders($ctx, true));
+    return [$subject, aea_clean_html($body)];
+}
+
+/* ------------------------------------------------------------------ OAuth */
+
+function aea_redirect_uri(): string {
+    $https = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+        || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https');
+    $host = (string)($_SERVER['HTTP_HOST'] ?? 'localhost');
+    $dir = rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/'))), '/');
+    return ($https ? 'https' : 'http') . '://' . $host . $dir . '/admin.php?action=appemail&page=oauth_callback';
+}
+
+function aea_oauth_configured(): bool {
+    $s = aea_settings();
+    return trim((string)($s['google_client_id'] ?? '')) !== '' && trim((string)($s['google_client_secret_enc'] ?? '')) !== '';
+}
+
+function aea_http(string $url, string $method = 'GET', array $headers = [], ?string $body = null): array {
+    if (function_exists('curl_init')) {
+        $ch = curl_init($url);
+        curl_setopt_array($ch, [
+            CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CUSTOMREQUEST  => $method,
+            CURLOPT_HTTPHEADER     => $headers,
+            CURLOPT_CONNECTTIMEOUT => 15,
+            CURLOPT_TIMEOUT        => 45,
+        ]);
+        if ($body !== null) curl_setopt($ch, CURLOPT_POSTFIELDS, $body);
+        $resp = curl_exec($ch);
+        $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+        $err = curl_error($ch);
+        curl_close($ch);
+        if ($resp === false) throw new RuntimeException('Google request failed: ' . $err);
+        return [$code, (string)$resp];
+    }
+    $opts = ['http' => ['method' => $method, 'header' => implode("\r\n", $headers), 'timeout' => 45, 'ignore_errors' => true]];
+    if ($body !== null) $opts['http']['content'] = $body;
+    $resp = @file_get_contents($url, false, stream_context_create($opts));
+    $code = 0;
+    if (!empty($http_response_header[0]) && preg_match('~HTTP/\S+\s+(\d{3})~', $http_response_header[0], $m)) $code = (int)$m[1];
+    if ($resp === false) throw new RuntimeException('Google request failed (enable the PHP cURL extension)');
+    return [$code, (string)$resp];
+}
+
+function aea_oauth_start(): void {
+    $s = aea_settings();
+    $clientId = trim((string)($s['google_client_id'] ?? ''));
+    $clientSecret = aea_decrypt($s['google_client_secret_enc'] ?? null);
+    if ($clientId === '' || $clientSecret === '') {
+        throw new RuntimeException('Ask an administrator to save the Google OAuth Client ID and Client Secret in Settings first.');
+    }
+    $state = bin2hex(random_bytes(24));
+    $_SESSION['aea_oauth_state'] = $state;
+    $params = [
+        'client_id'              => $clientId,
+        'redirect_uri'           => aea_redirect_uri(),
+        'response_type'          => 'code',
+        'scope'                  => 'openid email https://www.googleapis.com/auth/gmail.send',
+        'access_type'            => 'offline',
+        'prompt'                 => 'consent',
+        'include_granted_scopes' => 'true',
+        'state'                  => $state,
+    ];
+    header('Location: https://accounts.google.com/o/oauth2/v2/auth?' . http_build_query($params));
+    exit;
+}
+
+function aea_oauth_callback(int $userId): string {
+    if (!empty($_GET['error'])) {
+        $err = preg_replace('/[^a-zA-Z0-9 _.-]/', '', (string)$_GET['error']);
+        throw new RuntimeException('Google sign-in was cancelled or denied' . ($err !== '' ? ' (' . $err . ')' : '') . '.');
+    }
+    $state = (string)($_GET['state'] ?? '');
+    $expected = (string)($_SESSION['aea_oauth_state'] ?? '');
+    unset($_SESSION['aea_oauth_state']);
+    if ($expected === '' || $state === '' || !hash_equals($expected, $state)) {
+        throw new RuntimeException('OAuth session expired. Click Connect Gmail again.');
+    }
+    $code = trim((string)($_GET['code'] ?? ''));
+    if ($code === '') throw new RuntimeException('Google did not return an authorization code.');
+    $s = aea_settings();
+    $clientId = trim((string)($s['google_client_id'] ?? ''));
+    $clientSecret = aea_decrypt($s['google_client_secret_enc'] ?? null);
+    if ($clientId === '' || $clientSecret === '') throw new RuntimeException('Google OAuth Client ID / Client Secret are not configured.');
+
+    [$status, $resp] = aea_http('https://oauth2.googleapis.com/token', 'POST', ['Content-Type: application/x-www-form-urlencoded'], http_build_query([
+        'code'          => $code,
+        'client_id'     => $clientId,
+        'client_secret' => $clientSecret,
+        'redirect_uri'  => aea_redirect_uri(),
+        'grant_type'    => 'authorization_code',
+    ]));
+    $data = json_decode((string)$resp, true);
+    if ($status !== 200 || empty($data['access_token'])) {
+        $msg = (string)($data['error_description'] ?? $data['error'] ?? ('HTTP ' . $status));
+        throw new RuntimeException('Google token exchange failed: ' . $msg);
+    }
+
+    $email = '';
+    if (!empty($data['id_token'])) {
+        $parts = explode('.', (string)$data['id_token']);
+        if (count($parts) >= 2) {
+            $payload = json_decode((string)base64_decode(strtr($parts[1], '-_', '+/')), true);
+            $email = trim((string)($payload['email'] ?? ''));
+        }
+    }
+    if ($email === '') {
+        [$st2, $r2] = aea_http('https://www.googleapis.com/oauth2/v3/userinfo', 'GET', ['Authorization: Bearer ' . $data['access_token']]);
+        $u2 = json_decode((string)$r2, true);
+        $email = trim((string)($u2['email'] ?? ''));
+    }
+    if ($email === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+        throw new RuntimeException('Could not read the Gmail address from Google.');
+    }
+
+    $refresh = (string)($data['refresh_token'] ?? '');
+    $expiresAt = gmdate('Y-m-d H:i:s', time() + max(60, (int)($data['expires_in'] ?? 3600)));
+    $now = aea_now();
+    $scope = substr((string)($data['scope'] ?? ''), 0, 500);
+    $db = aea_db();
+    $q = $db->prepare('SELECT id, refresh_token_enc FROM aea_tokens WHERE user_id = ? AND email = ? LIMIT 1');
+    $q->execute([$userId, $email]);
+    $existing = $q->fetch();
+    if ($existing) {
+        $encRefresh = $refresh !== '' ? aea_encrypt($refresh) : ($existing['refresh_token_enc'] ?: null);
+        $db->prepare('UPDATE aea_tokens SET access_token_enc = ?, refresh_token_enc = ?, expires_at = ?, scope = ?, active = 1, updated_at = ? WHERE id = ?')
+           ->execute([aea_encrypt((string)$data['access_token']), $encRefresh, $expiresAt, $scope, $now, (int)$existing['id']]);
+    } else {
+        $db->prepare('INSERT INTO aea_tokens (user_id, email, access_token_enc, refresh_token_enc, expires_at, scope, active, created_at, updated_at) VALUES (?,?,?,?,?,?,1,?,?)')
+           ->execute([$userId, $email, aea_encrypt((string)$data['access_token']), $refresh !== '' ? aea_encrypt($refresh) : null, $expiresAt, $scope, $now, $now]);
+    }
+    return $email;
+}
+
+function aea_token_row_by_email(string $email): ?array {
+    $q = aea_db()->prepare('SELECT * FROM aea_tokens WHERE email = ? AND active = 1 ORDER BY updated_at DESC, id DESC LIMIT 1');
+    $q->execute([$email]);
+    return $q->fetch() ?: null;
+}
+
+function aea_token_access(array $token): string {
+    $expires = !empty($token['expires_at']) ? (int)strtotime($token['expires_at'] . ' UTC') : 0;
+    if ($expires > time() + 60) {
+        try {
+            $access = aea_decrypt($token['access_token_enc'] ?? null);
+            if ($access !== '') return $access;
+        } catch (Throwable $e) {
+            // fall through to refresh
+        }
+    }
+    $refresh = aea_decrypt($token['refresh_token_enc'] ?? null);
+    if ($refresh === '') {
+        throw new RuntimeException('No refresh token stored for ' . $token['email'] . '. Connect this Gmail account again in Settings.');
+    }
+    $settings = aea_settings();
+    $clientId = trim((string)($settings['google_client_id'] ?? ''));
+    $clientSecret = aea_decrypt($settings['google_client_secret_enc'] ?? null);
+    if ($clientId === '' || $clientSecret === '') {
+        throw new RuntimeException('Google OAuth Client ID / Client Secret are not configured in Settings.');
+    }
+    [$code, $resp] = aea_http('https://oauth2.googleapis.com/token', 'POST', ['Content-Type: application/x-www-form-urlencoded'], http_build_query([
+        'client_id'     => $clientId,
+        'client_secret' => $clientSecret,
+        'refresh_token' => $refresh,
+        'grant_type'    => 'refresh_token',
+    ]));
+    $data = json_decode((string)$resp, true);
+    if ($code !== 200 || empty($data['access_token'])) {
+        $msg = (string)($data['error_description'] ?? $data['error'] ?? ('HTTP ' . $code));
+        if (($data['error'] ?? '') === 'invalid_grant') {
+            aea_db()->prepare('UPDATE aea_tokens SET active = 0, updated_at = ? WHERE id = ?')->execute([aea_now(), (int)$token['id']]);
+            throw new RuntimeException('Gmail connection for ' . $token['email'] . ' expired or was revoked. Connect it again in Settings.');
+        }
+        throw new RuntimeException('Could not refresh the Gmail token: ' . $msg);
+    }
+    $newAccess = (string)$data['access_token'];
+    $newRefresh = !empty($data['refresh_token']) ? (string)$data['refresh_token'] : null;
+    $expiresIn = max(60, (int)($data['expires_in'] ?? 3600));
+    aea_db()->prepare('UPDATE aea_tokens SET access_token_enc = ?, refresh_token_enc = COALESCE(?, refresh_token_enc), expires_at = ?, updated_at = ? WHERE id = ?')
+       ->execute([aea_encrypt($newAccess), $newRefresh !== null ? aea_encrypt($newRefresh) : null,
+                  gmdate('Y-m-d H:i:s', time() + $expiresIn), aea_now(), (int)$token['id']]);
+    return $newAccess;
+}
+
+/* ------------------------------------------------------------------ drafts */
+
+function aea_draft(int $id): ?array {
+    $q = aea_db()->prepare("SELECT d.*, r.job_title, r.rlocation, r.rduration, r.rend_client, r.jobtype, r.emp_type,
+            c.cfname, c.cmname, c.clname, c.cm_email, c.resume AS consultant_resume,
+            sm.name AS sm_name, sm.email AS sm_email, creator.name AS creator_name
+        FROM aea_drafts d
+        LEFT JOIN req r ON r.reqid = d.reqid
+        LEFT JOIN consultants c ON c.cid = d.consultant_id
+        LEFT JOIN users sm ON sm.uid = d.sm_uid
+        LEFT JOIN users creator ON creator.uid = d.created_by
+        WHERE d.id = ? LIMIT 1");
+    $q->execute([$id]);
+    return $q->fetch() ?: null;
+}
+
+function aea_can_edit(array $user, array $draft): bool {
+    return (int)$user['level'] === 1
+        || (int)$draft['created_by'] === (int)$user['uid']
+        || (int)$draft['sm_uid'] === (int)$user['uid'];
+}
+
+function aea_attachments(int $draftId): array {
+    $q = aea_db()->prepare('SELECT * FROM aea_attachments WHERE draft_id = ? ORDER BY id');
+    $q->execute([$draftId]);
+    return $q->fetchAll();
+}
+
+function aea_mime_type(string $path, string $name): string {
+    $ext = strtolower(pathinfo($name, PATHINFO_EXTENSION));
+    $map = [
+        'pdf'  => 'application/pdf',
+        'doc'  => 'application/msword',
+        'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        'rtf'  => 'application/rtf',
+        'txt'  => 'text/plain',
+        'odt'  => 'application/vnd.oasis.opendocument.text',
+    ];
+    if (function_exists('finfo_open') && is_file($path)) {
+        $fi = finfo_open(FILEINFO_MIME_TYPE);
+        $m = $fi ? finfo_file($fi, $path) : '';
+        if ($fi) finfo_close($fi);
+        if ($m) return $m;
+    }
+    return $map[$ext] ?? 'application/octet-stream';
+}
+
+/**
+ * Create the draft when an application is added to a requirement.
+ * Returns the new draft id. Safe to call from addapp.php.
+ */
+function aea_create_draft_for_app(int $appId, ?int $smUid = null): int {
+    aea_schema();
+    $db = aea_db();
+    $ctx = aea_draft_context($appId);
+    if (!$ctx) throw new RuntimeException('Application not found for email draft.');
+    $smUid = ($smUid !== null && $smUid > 0) ? $smUid : (int)$ctx['sm_uid'];
+    if ($smUid <= 0) $smUid = (int)($ctx['sm_uid'] ?? 0);
+
+    $to = trim((string)($ctx['cm_email'] ?? ''));
+    if ($to === '0') $to = '';
+    if ($to !== '' && !filter_var($to, FILTER_VALIDATE_EMAIL)) $to = '';
+
+    // BCC: the SM who added the application to the role.
+    $bcc = '';
+    $smEmail = trim((string)($ctx['sm_email'] ?? ''));
+    if ($smEmail !== '' && filter_var($smEmail, FILTER_VALIDATE_EMAIL)) $bcc = $smEmail;
+
+    $settings = aea_settings();
+    $cc = '';
+    try { $cc = aea_parse_emails((string)($settings['cc_emails'] ?? ''), 'CC group'); }
+    catch (Throwable $e) { $cc = ''; }
+
+    $tpl = aea_default_template((int)($settings['default_template_id'] ?? 0));
+    if ($tpl) {
+        [$subject, $body] = aea_render_template($tpl, $ctx);
+    } else {
+        $subject = 'Requirement: ' . trim((string)($ctx['job_title'] ?? ''));
+        $body = '<p>' . aea_h($ctx['job_title'] ?? '') . '</p>';
+    }
+
+    // Send from the SM's connected Gmail first, else any connected mailbox.
+    $from = '';
+    if ($smUid > 0) {
+        $q = $db->prepare('SELECT email FROM aea_tokens WHERE active = 1 AND user_id = ? ORDER BY updated_at DESC, id DESC LIMIT 1');
+        $q->execute([$smUid]);
+        $from = (string)($q->fetchColumn() ?: '');
+    }
+    if ($from === '') {
+        $from = (string)($db->query('SELECT email FROM aea_tokens WHERE active = 1 ORDER BY updated_at DESC, id DESC LIMIT 1')->fetchColumn() ?: '');
+    }
+
+    $createdBy = !empty($_SESSION['id']) ? (int)$_SESSION['id'] : $smUid;
+    $now = aea_now();
+    $db->prepare("INSERT INTO aea_drafts (app_id, reqid, consultant_id, sm_uid, created_by, from_email, to_email, cc_emails, bcc_emails, subject, body, template_id, status, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)")
+       ->execute([
+           $appId, (int)$ctx['reqid'], (int)$ctx['consultant_id'], $smUid, $createdBy,
+           $from, $to, $cc, $bcc, $subject, $body, $tpl ? (int)$tpl['id'] : 0, $now, $now,
+       ]);
+    return (int)$db->lastInsertId();
+}
+
+/* ------------------------------------------------------------- attachments */
+
+function aea_handle_upload(int $draftId): void {
+    if (empty($_FILES['resume_file']) || !is_array($_FILES['resume_file'])) return;
+    $f = $_FILES['resume_file'];
+    $err = (int)($f['error'] ?? UPLOAD_ERR_NO_FILE);
+    if ($err === UPLOAD_ERR_NO_FILE) return;
+    if ($err !== UPLOAD_ERR_OK) throw new RuntimeException('Resume upload failed (upload error code ' . $err . ').');
+    $size = (int)($f['size'] ?? 0);
+    if ($size <= 0) throw new RuntimeException('The uploaded file is empty.');
+    if ($size > 15 * 1024 * 1024) throw new RuntimeException('Resume file is too large (max 15 MB).');
+    $orig = trim((string)($f['name'] ?? ''));
+    $ext = strtolower(pathinfo($orig, PATHINFO_EXTENSION));
+    if (!in_array($ext, ['pdf', 'doc', 'docx', 'rtf', 'txt', 'odt'], true)) {
+        throw new RuntimeException('Only PDF, DOC, DOCX, RTF, TXT or ODT files can be attached.');
+    }
+    $dir = __DIR__ . '/app_email_uploads';
+    if (!is_dir($dir)) @mkdir($dir, 0755, true);
+    if (!is_file($dir . '/.htaccess')) {
+        @file_put_contents($dir . '/.htaccess', "Options -Indexes\n<IfModule mod_authz_core.c>\nRequire all denied\n</IfModule>\n<IfModule !mod_authz_core.c>\nDeny from all\n</IfModule>\n");
+    }
+    $stored = 'app_email_uploads/' . date('Ymd') . '_' . bin2hex(random_bytes(8)) . '.' . $ext;
+    if (!move_uploaded_file((string)$f['tmp_name'], __DIR__ . '/' . $stored)) {
+        throw new RuntimeException('Could not save the uploaded resume. Check folder write permission.');
+    }
+    $safeName = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', basename($orig));
+    if ($safeName === '' || $safeName === null) $safeName = 'resume.' . $ext;
+    aea_db()->prepare('INSERT INTO aea_attachments (draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at) VALUES (?,?,?,?,?,?,?)')
+       ->execute([$draftId, $safeName, $stored, aea_mime_type(__DIR__ . '/' . $stored, $safeName), $size, 'upload', aea_now()]);
+}
+
+function aea_attach_consultant_resume(int $draftId, int $consultantId): void {
+    $q = aea_db()->prepare('SELECT cfname, cmname, clname, resume FROM consultants WHERE cid = ?');
+    $q->execute([$consultantId]);
+    $c = $q->fetch();
+    if (!$c) throw new RuntimeException('Consultant not found.');
+    $resume = trim((string)($c['resume'] ?? ''));
+    if ($resume === '' || $resume === '0') throw new RuntimeException('This consultant has no resume on file.');
+    $resume = basename($resume);
+    $rel = 'consultants_data/resume/' . $resume;
+    $abs = __DIR__ . '/' . $rel;
+    if (!is_file($abs)) throw new RuntimeException('The consultant resume file was not found on the server.');
+    $dup = aea_db()->prepare('SELECT COUNT(*) FROM aea_attachments WHERE draft_id = ? AND stored_path = ?');
+    $dup->execute([$draftId, $rel]);
+    if ((int)$dup->fetchColumn() > 0) return;
+    $ext = strtolower(pathinfo($resume, PATHINFO_EXTENSION));
+    $name = trim(($c['cfname'] ?? '') . ' ' . ($c['clname'] ?? '')) . ' Resume' . ($ext ? '.' . $ext : '');
+    $name = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', $name);
+    aea_db()->prepare('INSERT INTO aea_attachments (draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at) VALUES (?,?,?,?,?,?,?)')
+       ->execute([$draftId, $name, $rel, aea_mime_type($abs, $name), (int)filesize($abs), 'consultant', aea_now()]);
+}
+
+function aea_delete_attachment(int $draftId, int $attId): void {
+    $q = aea_db()->prepare('SELECT * FROM aea_attachments WHERE id = ? AND draft_id = ?');
+    $q->execute([$attId, $draftId]);
+    $a = $q->fetch();
+    if (!$a) return;
+    aea_db()->prepare('DELETE FROM aea_attachments WHERE id = ?')->execute([$attId]);
+    if (strpos((string)$a['stored_path'], 'app_email_uploads/') === 0) {
+        $p = __DIR__ . '/' . $a['stored_path'];
+        if (is_file($p)) @unlink($p);
+    }
+}
+
+/* -------------------------------------------------------------- MIME + send */
+
+function aea_header_value(string $value): string {
+    $value = str_replace(["\r", "\n"], ' ', $value);
+    if (preg_match('/^[\x20-\x7E]*$/', $value)) return $value;
+    return '=?UTF-8?B?' . base64_encode($value) . '?=';
+}
+
+function aea_b64url(string $s): string {
+    return rtrim(strtr(base64_encode($s), '+/', '-_'), '=');
+}
+
+function aea_build_raw(array $draft, array $attachments, string $fromName = ''): string {
+    $eol = "\r\n";
+    $fromEmail = trim((string)($draft['from_email'] ?? ''));
+    if ($fromEmail === '' || !filter_var($fromEmail, FILTER_VALIDATE_EMAIL)) {
+        throw new RuntimeException('Choose a From Gmail address before sending.');
+    }
+    $to = aea_parse_emails((string)($draft['to_email'] ?? ''), 'To');
+    if ($to === '') throw new RuntimeException('Add a To email address before sending.');
+    $cc = aea_parse_emails((string)($draft['cc_emails'] ?? ''), 'CC');
+    $bcc = aea_parse_emails((string)($draft['bcc_emails'] ?? ''), 'BCC');
+    $subject = trim((string)($draft['subject'] ?? ''));
+    if ($subject === '') throw new RuntimeException('Subject is required before sending.');
+    $html = aea_clean_html((string)($draft['body'] ?? ''));
+    $text = aea_html_to_text($html);
+    if ($text === '') throw new RuntimeException('Email body is empty.');
+
+    $domain = substr(strrchr($fromEmail, '@'), 1) ?: 'localhost';
+    $headers = [];
+    $headers[] = 'From: ' . ($fromName !== '' ? aea_header_value($fromName) . ' ' : '') . '<' . $fromEmail . '>';
+    $headers[] = 'To: ' . $to;
+    if ($cc !== '') $headers[] = 'Cc: ' . $cc;
+    if ($bcc !== '') $headers[] = 'Bcc: ' . $bcc;
+    $headers[] = 'Subject: ' . aea_header_value($subject);
+    $headers[] = 'Date: ' . date('r');
+    $headers[] = 'Message-ID: <' . bin2hex(random_bytes(12)) . '@' . $domain . '>';
+    $headers[] = 'MIME-Version: 1.0';
+
+    $alt = 'aea-alt-' . bin2hex(random_bytes(8));
+    $mix = 'aea-mix-' . bin2hex(random_bytes(8));
+    $hasAtt = !empty($attachments);
+    $headers[] = $hasAtt
+        ? 'Content-Type: multipart/mixed; boundary="' . $mix . '"'
+        : 'Content-Type: multipart/alternative; boundary="' . $alt . '"';
+
+    $body = '';
+    if ($hasAtt) {
+        $body .= '--' . $mix . $eol . 'Content-Type: multipart/alternative; boundary="' . $alt . '"' . $eol . $eol;
+    }
+    $body .= '--' . $alt . $eol
+        . 'Content-Type: text/plain; charset=UTF-8' . $eol
+        . 'Content-Transfer-Encoding: base64' . $eol . $eol
+        . rtrim(chunk_split(base64_encode($text), 76, $eol)) . $eol;
+    $body .= '--' . $alt . $eol
+        . 'Content-Type: text/html; charset=UTF-8' . $eol
+        . 'Content-Transfer-Encoding: base64' . $eol . $eol
+        . rtrim(chunk_split(base64_encode($html), 76, $eol)) . $eol;
+    $body .= '--' . $alt . '--' . $eol;
+
+    if ($hasAtt) {
+        foreach ($attachments as $a) {
+            $rel = ltrim(str_replace('\\', '/', (string)$a['stored_path']), '/');
+            if (strpos($rel, '..') !== false) throw new RuntimeException('Invalid attachment path.');
+            $abs = __DIR__ . '/' . $rel;
+            if (!is_file($abs)) throw new RuntimeException('Attachment file is missing: ' . $a['file_name']);
+            $data = file_get_contents($abs);
+            if ($data === false) throw new RuntimeException('Could not read attachment: ' . $a['file_name']);
+            $safeName = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', (string)$a['file_name']);
+            if ($safeName === '' || $safeName === null) $safeName = 'attachment.bin';
+            $mime = preg_replace('~[^A-Za-z0-9/+.-]~', '', (string)($a['mime_type'] ?: 'application/octet-stream'));
+            $body .= '--' . $mix . $eol
+                . 'Content-Type: ' . $mime . '; name="' . $safeName . '"' . $eol
+                . 'Content-Transfer-Encoding: base64' . $eol
+                . 'Content-Disposition: attachment; filename="' . $safeName . '"' . $eol . $eol
+                . rtrim(chunk_split(base64_encode($data), 76, $eol)) . $eol;
+        }
+        $body .= '--' . $mix . '--' . $eol;
+    }
+    return implode($eol, $headers) . $eol . $eol . $body;
+}
+
+/** Send one draft through the Gmail API. Returns ['id' => ..., 'sent_at' => ...]. */
+function aea_send_draft(int $draftId): array {
+    $db = aea_db();
+    $draft = aea_draft($draftId);
+    if (!$draft) throw new RuntimeException('Draft not found.');
+    if (($draft['status'] ?? '') === 'sent') {
+        throw new RuntimeException('This email was already sent.');
+    }
+    $fromEmail = trim((string)$draft['from_email']);
+    $token = aea_token_row_by_email($fromEmail);
+    if (!$token) {
+        throw new RuntimeException('The From address ' . $fromEmail . ' is not connected to Gmail. Connect it in Settings or choose another From address.');
+    }
+    $access = aea_token_access($token);
+
+    $attachments = aea_attachments($draftId);
+    $ownerQ = $db->prepare('SELECT name FROM users WHERE uid = ?');
+    $ownerQ->execute([(int)$token['user_id']]);
+    $fromName = trim((string)($ownerQ->fetchColumn() ?: ''));
+    $raw = aea_build_raw($draft, $attachments, $fromName);
+
+    [$code, $resp] = aea_http(
+        'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+        'POST',
+        ['Authorization: Bearer ' . $access, 'Content-Type: application/json'],
+        json_encode(['raw' => aea_b64url($raw)])
+    );
+    $data = json_decode((string)$resp, true);
+    if ($code !== 200 || empty($data['id'])) {
+        $msg = (string)($data['error']['message'] ?? $data['error_description'] ?? $data['error'] ?? ('HTTP ' . $code));
+        $db->prepare('UPDATE aea_drafts SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status <> ?')
+           ->execute(['failed', $msg, aea_now(), $draftId, 'sent']);
+        throw new RuntimeException('Gmail send failed: ' . $msg);
+    }
+    $now = aea_now();
+    $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, gmail_thread_id = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
+       ->execute([$now, (string)$data['id'], (string)($data['threadId'] ?? ''), $now, $draftId]);
+    return ['id' => (string)$data['id'], 'sent_at' => $now];
+}

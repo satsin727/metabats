@@ -42,7 +42,21 @@ if(isset($_SESSION['username']) && $dta['sess']==$_SESSION['username'])
 			else
 			{
 			$conn->query(("INSERT INTO `app_data` (`uid`, `reqid`, `client_id`, `consultant_id`, `appdate`) VALUES ($uid, $reqid, $client_id, $consultant_id, " . bats_q("$currentdatetime") . ")"));
-			echo "<script>alert('Application Added.');window.close();</script>"; }
+			$new_app_id = (int)$conn->lastInsertId();
+			$draft_id = 0;
+			try {
+				require_once __DIR__ . '/app_email_lib.php';
+				$draft_id = aea_create_draft_for_app($new_app_id, (int)$uid);
+			} catch (Throwable $e) {
+				error_log('Application email draft was not created: ' . $e->getMessage());
+			}
+			if ($draft_id > 0) {
+				$draft_url = 'admin.php?action=appemail&page=edit&id=' . $draft_id;
+				echo "<script>alert('Application Added. Email draft created.');var aeaUrl=" . json_encode($draft_url) . ";if (window.opener && !window.opener.closed) { window.opener.location.href = aeaUrl; window.close(); } else { window.location.href = aeaUrl; }</script>";
+			} else {
+				echo "<script>alert('Application Added.');window.close();</script>";
+			}
+		}
 		}
 		else
 		{

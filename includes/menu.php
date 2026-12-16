@@ -112,6 +112,13 @@ $selected = isset($_GET['action']) ? $_GET['action'] : '';
                 </a>
             </li>
 
+            <!-- Application Emails (draft per application, Gmail API) -->
+            <li class="<?php echo ($selected == "appemail") ? "active" : "parent"; ?>" style="padding-left: 10px;">
+                <a href="admin.php?action=appemail">
+                    <svg class="glyph stroked upload"><use xlink:href="#stroked-upload"></use></svg> Application Emails
+                </a>
+            </li>
+
             <!-- Rate Confirmations -->
             <li class="<?php echo ($selected == "showrc") ? "active" : "parent"; ?>" style="padding-left: 10px;">
                 <a href="admin.php?action=showrc">

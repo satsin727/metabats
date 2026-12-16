@@ -18,6 +18,9 @@ tmp/*
 files/lists/*
 !files/lists/.gitkeep
 !files/lists/.htaccess
+app_email_uploads/*
+!app_email_uploads/.gitkeep
+!app_email_uploads/.htaccess
 
 # --- Secrets / DB dumps ---
 *.sql

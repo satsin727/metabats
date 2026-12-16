@@ -51,6 +51,8 @@ switch ( $action) {
     break;
     case 'emaildistribution': require 'email_distribution.php';
     break;
+    case 'appemail': appemail();
+    break;
     case 'opentasks': require 'tasks.php';
     break;
     case 'dailyworkflow': require 'dailyworkflow.php';
@@ -236,6 +238,10 @@ function postreq_cp() {
 function showreqs() {
     $selected = "showreqs";
     require ( "showrek.php");
+}
+function appemail() {
+    $selected = "appemail";
+    require ( "app_email.php");
 }
 function showteamreqs() {
     $selected = "showteamreqs";
