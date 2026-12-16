@@ -119,6 +119,7 @@ function aea_schema(): void {
         "CREATE TABLE IF NOT EXISTS aea_settings (
             id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
             cc_emails TEXT NULL,
+            default_cc_group_id INT NOT NULL DEFAULT 0,
             default_template_id INT NOT NULL DEFAULT 0,
             google_client_id VARCHAR(255) NOT NULL DEFAULT '',
             google_client_secret_enc TEXT NULL,
@@ -138,6 +139,15 @@ function aea_schema(): void {
             updated_at DATETIME NULL,
             UNIQUE KEY uq_aea_user_email (user_id, email),
             KEY idx_aea_email (email)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
+        "CREATE TABLE IF NOT EXISTS aea_cc_groups (
+            id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
+            name VARCHAR(150) NOT NULL,
+            emails TEXT NOT NULL,
+            is_default TINYINT(1) NOT NULL DEFAULT 0,
+            active TINYINT(1) NOT NULL DEFAULT 1,
+            created_at DATETIME NULL,
+            updated_at DATETIME NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
         "CREATE TABLE IF NOT EXISTS aea_templates (
             id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -190,6 +200,13 @@ function aea_schema(): void {
         catch (Throwable $e) { error_log('aea_schema: ' . $e->getMessage()); }
     }
     try {
+        if (!(bool)$db->query("SHOW COLUMNS FROM aea_settings LIKE 'default_cc_group_id'")->fetch()) {
+            $db->exec('ALTER TABLE aea_settings ADD COLUMN default_cc_group_id INT NOT NULL DEFAULT 0');
+        }
+    } catch (Throwable $e) {
+        error_log('aea_schema col: ' . $e->getMessage());
+    }
+    try {
         if ((int)$db->query('SELECT COUNT(*) FROM aea_settings')->fetchColumn() === 0) {
             $db->exec("INSERT INTO aea_settings (id, cc_emails, default_template_id) VALUES (1, '', 0)");
         }
@@ -211,6 +228,15 @@ function aea_schema(): void {
             $tid = (int)$db->lastInsertId();
             $db->prepare('UPDATE aea_settings SET default_template_id = ? WHERE id = 1 AND (default_template_id = 0 OR default_template_id IS NULL)')
                ->execute([$tid]);
+        }
+        if ((int)$db->query('SELECT COUNT(*) FROM aea_cc_groups')->fetchColumn() === 0) {
+            $legacyCc = trim((string)$db->query('SELECT cc_emails FROM aea_settings WHERE id = 1')->fetchColumn());
+            if ($legacyCc !== '') {
+                $ccNow = aea_now();
+                $db->prepare('INSERT INTO aea_cc_groups (name, emails, is_default, active, created_at, updated_at) VALUES (?,?,1,1,?,?)')
+                   ->execute(['Default', $legacyCc, $ccNow, $ccNow]);
+                $db->prepare('UPDATE aea_settings SET default_cc_group_id = ? WHERE id = 1')->execute([(int)$db->lastInsertId()]);
+            }
         }
     } catch (Throwable $e) {
         error_log('aea_schema seed: ' . $e->getMessage());
@@ -238,6 +264,22 @@ function aea_default_template(int $preferredId = 0): ?array {
     }
     $row = $db->query('SELECT * FROM aea_templates WHERE active = 1 ORDER BY is_default DESC, id ASC LIMIT 1')->fetch();
     return $row ?: null;
+}
+
+/* --------------------------------------------------------------- CC groups */
+
+function aea_cc_groups(bool $activeOnly = true): array {
+    return aea_db()->query('SELECT * FROM aea_cc_groups' . ($activeOnly ? ' WHERE active = 1' : '') . ' ORDER BY is_default DESC, name ASC, id ASC')->fetchAll();
+}
+
+/** The CC group used for new drafts: the default active group, or the legacy settings text. */
+function aea_default_cc_group(): ?array {
+    $row = aea_db()->query('SELECT * FROM aea_cc_groups WHERE active = 1 ORDER BY is_default DESC, id ASC LIMIT 1')->fetch();
+    if ($row) return $row;
+    $settings = aea_settings();
+    $legacy = trim((string)($settings['cc_emails'] ?? ''));
+    if ($legacy !== '') return ['id' => 0, 'name' => 'Default', 'emails' => $legacy, 'is_default' => 1, 'active' => 1];
+    return null;
 }
 
 /* ------------------------------------------------------------- email fields */
@@ -553,7 +595,7 @@ function aea_draft(int $id): ?array {
 }
 
 function aea_can_edit(array $user, array $draft): bool {
-    return (int)$user['level'] === 1
+    return in_array((int)$user['level'], [1, 2], true)
         || (int)$draft['created_by'] === (int)$user['uid']
         || (int)$draft['sm_uid'] === (int)$user['uid'];
 }
@@ -606,8 +648,10 @@ function aea_create_draft_for_app(int $appId, ?int $smUid = null): int {
 
     $settings = aea_settings();
     $cc = '';
-    try { $cc = aea_parse_emails((string)($settings['cc_emails'] ?? ''), 'CC group'); }
-    catch (Throwable $e) { $cc = ''; }
+    try {
+        $ccGroup = aea_default_cc_group();
+        if ($ccGroup) $cc = aea_parse_emails((string)($ccGroup['emails'] ?? ''), 'CC group');
+    } catch (Throwable $e) { $cc = ''; }
 
     $tpl = aea_default_template((int)($settings['default_template_id'] ?? 0));
     if ($tpl) {

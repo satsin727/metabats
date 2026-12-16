@@ -12,8 +12,9 @@ aea_schema();
 $selected = 'appemail';
 $db = aea_db();
 $isAdmin = (int)$user['level'] === 1;
+$canSeeAll = in_array((int)$user['level'], [1, 2], true); // Admin and managers see all drafts.
 $page = (string)($_GET['page'] ?? 'drafts');
-$allowedPages = ['drafts', 'edit', 'review', 'templates', 'settings'];
+$allowedPages = ['drafts', 'edit', 'review', 'templates', 'ccgroups', 'settings'];
 if (!in_array($page, $allowedPages, true)) $page = 'drafts';
 
 /* ------------------------------------------------ OAuth (redirects, no HTML) */
@@ -173,9 +174,64 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             aea_redirect('templates', 'Template deleted.');
         }
 
+        if ($op === 'cc_group_save') {
+            if (!$isAdmin) throw new RuntimeException('Only administrators can manage CC groups.');
+            $gid = (int)($_POST['group_id'] ?? 0);
+            $name = trim((string)($_POST['name'] ?? ''));
+            if ($name === '') throw new RuntimeException('CC group name is required.');
+            if (strlen($name) > 150) throw new RuntimeException('CC group name must be 150 characters or fewer.');
+            $emails = aea_parse_emails((string)($_POST['emails'] ?? ''), 'CC group');
+            if ($emails === '') throw new RuntimeException('Add at least one email address to the CC group.');
+            $isDefault = !empty($_POST['is_default']) ? 1 : 0;
+            $active = (isset($_POST['active']) || $gid === 0) ? 1 : 0;
+            $now = aea_now();
+            $db->beginTransaction();
+            try {
+                if ($isDefault) $db->exec('UPDATE aea_cc_groups SET is_default = 0');
+                if ($gid > 0) {
+                    $db->prepare('UPDATE aea_cc_groups SET name = ?, emails = ?, is_default = ?, active = ?, updated_at = ? WHERE id = ?')
+                       ->execute([$name, $emails, $isDefault, $active, $now, $gid]);
+                } else {
+                    $db->prepare('INSERT INTO aea_cc_groups (name, emails, is_default, active, created_at, updated_at) VALUES (?,?,?,?,?,?)')
+                       ->execute([$name, $emails, $isDefault, $active, $now, $now]);
+                    $gid = (int)$db->lastInsertId();
+                }
+                if ($isDefault) $db->prepare('UPDATE aea_settings SET default_cc_group_id = ? WHERE id = 1')->execute([$gid]);
+                $db->commit();
+            } catch (Throwable $e) {
+                if ($db->inTransaction()) $db->rollBack();
+                throw $e;
+            }
+            aea_redirect('ccgroups', 'CC group saved.');
+        }
+
+        if ($op === 'cc_group_toggle') {
+            if (!$isAdmin) throw new RuntimeException('Only administrators can change CC groups.');
+            $gid = (int)($_POST['group_id'] ?? 0);
+            $db->prepare('UPDATE aea_cc_groups SET active = IF(active = 1, 0, 1), updated_at = ? WHERE id = ?')->execute([aea_now(), $gid]);
+            aea_redirect('ccgroups', 'CC group updated.');
+        }
+
+        if ($op === 'cc_group_delete') {
+            if (!$isAdmin) throw new RuntimeException('Only administrators can delete CC groups.');
+            $gid = (int)($_POST['group_id'] ?? 0);
+            if ($gid <= 0) throw new RuntimeException('Invalid CC group.');
+            $q = $db->prepare('SELECT name FROM aea_cc_groups WHERE id = ?');
+            $q->execute([$gid]);
+            if (!$q->fetch()) throw new RuntimeException('CC group not found.');
+            $db->prepare('DELETE FROM aea_cc_groups WHERE id = ?')->execute([$gid]);
+            $db->prepare('UPDATE aea_settings SET default_cc_group_id = 0 WHERE id = 1 AND default_cc_group_id = ?')->execute([$gid]);
+            aea_redirect('ccgroups', 'CC group deleted.');
+        }
+
         if ($op === 'settings_save') {
             if (!$isAdmin) throw new RuntimeException('Only administrators can change these settings.');
-            $cc = aea_parse_emails((string)($_POST['cc_emails'] ?? ''), 'CC group');
+            $ccGroupId = (int)($_POST['default_cc_group_id'] ?? 0);
+            if ($ccGroupId > 0) {
+                $chk = $db->prepare('SELECT COUNT(*) FROM aea_cc_groups WHERE id = ? AND active = 1');
+                $chk->execute([$ccGroupId]);
+                if (!(int)$chk->fetchColumn()) $ccGroupId = 0;
+            }
             $tid = (int)($_POST['default_template_id'] ?? 0);
             if ($tid > 0) {
                 $chk = $db->prepare('SELECT COUNT(*) FROM aea_templates WHERE id = ? AND active = 1');
@@ -187,10 +243,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $secret = trim((string)($_POST['google_client_secret'] ?? ''));
             $secretEnc = $secret !== '' ? aea_encrypt($secret) : null;
             $clearSecret = !empty($_POST['clear_google_secret']) ? 1 : 0;
-            $db->prepare('UPDATE aea_settings SET cc_emails = ?, default_template_id = ?, google_client_id = ?,
+            $db->prepare('UPDATE aea_settings SET default_cc_group_id = ?, default_template_id = ?, google_client_id = ?,
                     google_client_secret_enc = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, google_client_secret_enc) END,
                     updated_by = ?, updated_at = ? WHERE id = 1')
-               ->execute([$cc, $tid, $clientId, $clearSecret, $secretEnc, (int)$user['uid'], aea_now()]);
+               ->execute([$ccGroupId, $tid, $clientId, $clearSecret, $secretEnc, (int)$user['uid'], aea_now()]);
             aea_redirect('settings', 'Settings saved.');
         }
 
@@ -244,19 +300,21 @@ if ($page === 'edit' || $page === 'review') {
 }
 
 if ($page === 'drafts') {
-    if ($isAdmin) {
-        $drafts = $db->query("SELECT d.*, r.job_title, r.rlocation, c.cfname, c.clname, c.cmname, sm.name AS sm_name
+    if ($canSeeAll) {
+        $drafts = $db->query("SELECT d.*, r.job_title, r.rlocation, c.cfname, c.clname, c.cmname, sm.name AS sm_name, creator.name AS creator_name
             FROM aea_drafts d
             LEFT JOIN req r ON r.reqid = d.reqid
             LEFT JOIN consultants c ON c.cid = d.consultant_id
             LEFT JOIN users sm ON sm.uid = d.sm_uid
-            ORDER BY d.id DESC LIMIT 300")->fetchAll();
+            LEFT JOIN users creator ON creator.uid = d.created_by
+            ORDER BY d.id DESC LIMIT 500")->fetchAll();
     } else {
-        $q = $db->prepare("SELECT d.*, r.job_title, r.rlocation, c.cfname, c.clname, c.cmname, sm.name AS sm_name
+        $q = $db->prepare("SELECT d.*, r.job_title, r.rlocation, c.cfname, c.clname, c.cmname, sm.name AS sm_name, creator.name AS creator_name
             FROM aea_drafts d
             LEFT JOIN req r ON r.reqid = d.reqid
             LEFT JOIN consultants c ON c.cid = d.consultant_id
             LEFT JOIN users sm ON sm.uid = d.sm_uid
+            LEFT JOIN users creator ON creator.uid = d.created_by
             WHERE d.created_by = ? OR d.sm_uid = ?
             ORDER BY d.id DESC LIMIT 300");
         $q->execute([(int)$user['uid'], (int)$user['uid']]);
@@ -271,6 +329,8 @@ if ($page === 'templates') {
 
 $settings = aea_settings();
 $allActiveTemplates = $db->query('SELECT * FROM aea_templates WHERE active = 1 ORDER BY is_default DESC, name ASC')->fetchAll();
+$allCcGroups = aea_cc_groups(false);
+$activeCcGroups = array_values(array_filter($allCcGroups, static fn($g) => (int)$g['active'] === 1));
 
 $tokens = [];
 if ($page === 'edit') {
@@ -341,6 +401,7 @@ require __DIR__ . '/includes/menu.php';
         <div class="aea-nav">
             <a class="btn btn-default <?= $page === 'drafts' ? 'active' : '' ?>" href="admin.php?action=appemail&amp;page=drafts">Drafts</a>
             <a class="btn btn-default <?= $page === 'templates' ? 'active' : '' ?>" href="admin.php?action=appemail&amp;page=templates">Templates</a>
+            <a class="btn btn-default <?= $page === 'ccgroups' ? 'active' : '' ?>" href="admin.php?action=appemail&amp;page=ccgroups">CC Groups</a>
             <a class="btn btn-default <?= $page === 'settings' ? 'active' : '' ?>" href="admin.php?action=appemail&amp;page=settings">Settings</a>
         </div>
 
@@ -353,6 +414,7 @@ require __DIR__ . '/includes/menu.php';
                 <?php if (!$drafts): ?>
                     <p class="muted">No drafts yet. Add an application to a requirement and the draft will appear here.</p>
                 <?php else: ?>
+                    <p class="muted"><?= $canSeeAll ? 'All application email drafts are shown with the email status.' : 'Your application email drafts are shown with the email status.' ?> Sent = email sent, Not sent = draft not sent yet, Failed = send error.</p>
                     <div class="scroll">
                         <table>
                             <thead>
@@ -363,7 +425,7 @@ require __DIR__ . '/includes/menu.php';
                                     <th>Requirement</th>
                                     <th>To</th>
                                     <th>From</th>
-                                    <th>Status</th>
+                                    <th>Email Status</th>
                                     <th>Action</th>
                                 </tr>
                             </thead>
@@ -371,17 +433,18 @@ require __DIR__ . '/includes/menu.php';
                             <?php foreach ($drafts as $d):
                                 $status = (string)$d['status'];
                                 $cls = $status === 'sent' ? 'aea-sent' : ($status === 'failed' ? 'aea-failed' : 'aea-draft');
+                                $statusLabel = $status === 'sent' ? 'Sent' : ($status === 'failed' ? 'Failed' : 'Not sent');
                                 $cname = trim(($d['cfname'] ?? '') . ' ' . ($d['cmname'] ?? '') . ' ' . ($d['clname'] ?? ''));
                             ?>
                                 <tr>
                                     <td><?= aea_h(aea_local($d['created_at'])) ?></td>
-                                    <td><?= aea_h($d['sm_name'] ?? '') ?></td>
+                                    <td><?= aea_h($d['sm_name'] ?? '') ?><?php if (!empty($d['creator_name']) && ($d['creator_name'] ?? '') !== ($d['sm_name'] ?? '')): ?><br><span class="muted">by <?= aea_h($d['creator_name']) ?></span><?php endif; ?></td>
                                     <td><?= aea_h($cname) ?></td>
                                     <td><?= aea_h($d['job_title'] ?? '') ?><?php if (!empty($d['rlocation'])): ?><br><span class="muted"><?= aea_h($d['rlocation']) ?></span><?php endif; ?></td>
                                     <td><?= aea_h($d['to_email'] ?? '') ?></td>
                                     <td><?= aea_h($d['from_email'] ?? '') ?></td>
                                     <td>
-                                        <span class="aea-label <?= $cls ?>"><?= aea_h(strtoupper($status)) ?></span>
+                                        <span class="aea-label <?= $cls ?>"><?= aea_h($statusLabel) ?></span>
                                         <?php if ($status === 'sent' && !empty($d['sent_at'])): ?><br><span class="muted"><?= aea_h(aea_local($d['sent_at'])) ?></span><?php endif; ?>
                                         <?php if ($status === 'failed' && !empty($d['last_error'])): ?><br><span class="muted" title="<?= aea_h($d['last_error']) ?>"><?= aea_h(substr($d['last_error'], 0, 80)) ?></span><?php endif; ?>
                                     </td>
@@ -457,9 +520,16 @@ require __DIR__ . '/includes/menu.php';
 
                     <div class="aea-grid">
                         <div class="aea-field">
-                            <label for="aea_cc">CC (default CC group)</label>
+                            <label for="aea_cc_pick">CC group</label>
+                            <select id="aea_cc_pick" onchange="var v=this.value; if(v!==''){document.getElementById('aea_cc').value=v;}">
+                                <option value="">Choose a CC group to fill the CC field</option>
+                                <?php foreach ($activeCcGroups as $g): ?>
+                                    <option value="<?= aea_h($g['emails']) ?>"><?= aea_h($g['name']) ?><?= (int)$g['is_default'] === 1 ? ' (default)' : '' ?></option>
+                                <?php endforeach; ?>
+                            </select>
+                            <label for="aea_cc" style="margin-top:6px;">CC</label>
                             <input type="text" name="cc_emails" id="aea_cc" value="<?= aea_h($draft['cc_emails'] ?? '') ?>" placeholder="email1@example.com, email2@example.com">
-                            <span class="muted">Separate emails with commas.</span>
+                            <span class="muted">Pick a group or type emails, separate with commas. Manage groups in <a href="admin.php?action=appemail&amp;page=ccgroups">CC Groups</a>.</span>
                         </div>
                         <div class="aea-field">
                             <label for="aea_bcc">BCC (SM)</label>
@@ -660,9 +730,84 @@ require __DIR__ . '/includes/menu.php';
                 <?php if (!$isAdmin): ?><p class="muted">Only administrators can change templates.</p><?php endif; ?>
             </div>
 
+        <?php elseif ($page === 'ccgroups'):
+            $editGroupId = (int)($_GET['edit'] ?? 0);
+            $editingGroup = null;
+            foreach ($allCcGroups as $g) { if ((int)$g['id'] === $editGroupId) $editingGroup = $g; }
+        ?>
+            <?php if ($isAdmin): ?>
+            <div class="panel">
+                <h4><?= $editingGroup ? 'Edit CC Group' : 'Create CC Group' ?></h4>
+                <p class="muted">A CC group is a named list of email addresses. New application drafts add the default group to CC. You can also pick any group on the draft edit page.</p>
+                <form method="post" action="admin.php?action=appemail&amp;page=ccgroups">
+                    <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
+                    <input type="hidden" name="op" value="cc_group_save">
+                    <input type="hidden" name="group_id" value="<?= $editingGroup ? (int)$editingGroup['id'] : 0 ?>">
+                    <div class="aea-field">
+                        <label for="aea_group_name">Group name</label>
+                        <input type="text" id="aea_group_name" name="name" maxlength="150" required value="<?= aea_h($editingGroup['name'] ?? '') ?>">
+                    </div>
+                    <div class="aea-field">
+                        <label for="aea_group_emails">Email addresses</label>
+                        <textarea id="aea_group_emails" name="emails" rows="3" required placeholder="email1@example.com, email2@example.com"><?= aea_h($editingGroup['emails'] ?? '') ?></textarea>
+                        <span class="muted">Separate emails with commas, semicolons or new lines.</span>
+                    </div>
+                    <div class="aea-field">
+                        <label style="display:inline; font-weight:400;"><input type="checkbox" name="is_default" value="1" <?= !empty($editingGroup['is_default']) ? 'checked' : '' ?>> Default CC group for new drafts</label>
+                        &nbsp;&nbsp;
+                        <label style="display:inline; font-weight:400;"><input type="checkbox" name="active" value="1" <?= (!$editingGroup || (int)$editingGroup['active'] === 1) ? 'checked' : '' ?>> Active</label>
+                    </div>
+                    <button type="submit" class="btn btn-primary">Save CC Group</button>
+                    <?php if ($editingGroup): ?><a class="btn btn-default" href="admin.php?action=appemail&amp;page=ccgroups">Cancel Edit</a><?php endif; ?>
+                </form>
+            </div>
+            <?php endif; ?>
+
+            <div class="panel">
+                <h4>CC Groups</h4>
+                <?php if (!$allCcGroups): ?>
+                    <p class="muted">No CC groups yet.<?= $isAdmin ? ' Create the first group above.' : ' Ask an administrator to create CC groups.' ?></p>
+                <?php else: ?>
+                    <div class="scroll">
+                        <table>
+                            <thead><tr><th>Name</th><th>Email Addresses</th><th>Default</th><th>Active</th><?php if ($isAdmin): ?><th>Action</th><?php endif; ?></tr></thead>
+                            <tbody>
+                            <?php foreach ($allCcGroups as $g): ?>
+                                <tr>
+                                    <td><?= aea_h($g['name']) ?></td>
+                                    <td><?= aea_h($g['emails']) ?></td>
+                                    <td><?= (int)$g['is_default'] === 1 ? 'Yes' : '' ?></td>
+                                    <td><?= (int)$g['active'] === 1 ? 'Yes' : 'No' ?></td>
+                                    <?php if ($isAdmin): ?>
+                                    <td>
+                                        <a class="btn btn-xs btn-primary" href="admin.php?action=appemail&amp;page=ccgroups&amp;edit=<?= (int)$g['id'] ?>">Edit</a>
+                                        <form method="post" action="admin.php?action=appemail&amp;page=ccgroups" style="display:inline-block;">
+                                            <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
+                                            <input type="hidden" name="op" value="cc_group_toggle">
+                                            <input type="hidden" name="group_id" value="<?= (int)$g['id'] ?>">
+                                            <button type="submit" class="btn btn-xs btn-default"><?= (int)$g['active'] === 1 ? 'Disable' : 'Enable' ?></button>
+                                        </form>
+                                        <form method="post" action="admin.php?action=appemail&amp;page=ccgroups" style="display:inline-block;" onsubmit="return confirm('Delete this CC group?');">
+                                            <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
+                                            <input type="hidden" name="op" value="cc_group_delete">
+                                            <input type="hidden" name="group_id" value="<?= (int)$g['id'] ?>">
+                                            <button type="submit" class="btn btn-xs btn-danger">Delete</button>
+                                        </form>
+                                    </td>
+                                    <?php endif; ?>
+                                </tr>
+                            <?php endforeach; ?>
+                            </tbody>
+                        </table>
+                    </div>
+                <?php endif; ?>
+                <?php if (!$isAdmin): ?><p class="muted">Only administrators can change CC groups.</p><?php endif; ?>
+            </div>
+
         <?php elseif ($page === 'settings'):
             $secretSaved = trim((string)($settings['google_client_secret_enc'] ?? '')) !== '';
             $redirectUri = aea_redirect_uri();
+        $activeCcGroupId = (int)($settings['default_cc_group_id'] ?? 0);
         ?>
             <div class="panel">
                 <h4>Gmail Connections (OAuth)</h4>
@@ -729,9 +874,14 @@ require __DIR__ . '/includes/menu.php';
                     <input type="hidden" name="op" value="settings_save">
 
                     <div class="aea-field">
-                        <label for="aea_cc_group">Default CC group</label>
-                        <textarea id="aea_cc_group" name="cc_emails" rows="3" placeholder="email1@example.com, email2@example.com"><?= aea_h($settings['cc_emails'] ?? '') ?></textarea>
-                        <span class="muted">Separate emails with commas, semicolons or new lines. These addresses are added to CC on every new application email draft.</span>
+                        <label for="aea_default_cc_group">Default CC group</label>
+                        <select id="aea_default_cc_group" name="default_cc_group_id">
+                            <option value="0">No default CC group</option>
+                            <?php foreach ($activeCcGroups as $g): ?>
+                                <option value="<?= (int)$g['id'] ?>"<?= $activeCcGroupId === (int)$g['id'] ? ' selected' : '' ?>><?= aea_h($g['name'] . ' - ' . $g['emails']) ?></option>
+                            <?php endforeach; ?>
+                        </select>
+                        <span class="muted">Manage groups under <a href="admin.php?action=appemail&amp;page=ccgroups">CC Groups</a>. This group is added to CC on every new application email draft.</span>
                     </div>
 
                     <div class="aea-field">
