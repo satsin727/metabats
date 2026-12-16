@@ -185,7 +185,43 @@ require('includes/menu.php');
     // Include nearby job details, but remove unrelated conversational preamble.
     while(chosen.length && !requirement.test(chosen[0]) && !role.test(chosen[0]))chosen.shift();
     while(chosen.length && !chosen[chosen.length-1])chosen.pop();
-    return chosen.join('\n').replace(/\n{3,}/g,'\n\n').trim();
+    return cleanJobDescription(chosen);
+  }
+  // Keep only the description body: drop lines that repeat the separate fields
+  // (title, location, duration, type) and the "Job Description" label, keep the
+  // author's line breaks, and make bullets and section headings uniform.
+  function cleanJobDescription(lines){
+    var meta=/^\s*(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)\s*[:\-]/i;
+    var cleaned=[];
+    for(var i=0;i<lines.length;i++){
+      var line=(lines[i]||'').replace(/[\u00a0\u200b]/g,' ').replace(/[ \t]+/g,' ').trim();
+      if(!line)continue;
+      if(meta.test(line))continue;
+      if(/^(?:job\s*)?description\s*[:\-]?\s*$/i.test(line))continue;
+      var pref=line.match(/^(?:job\s*)?description\s*[:\-]\s*(.+)$/i);
+      if(pref)line=pref[1].trim();
+      if(/^[•●▪◦*]\s+/.test(line)||/^[–—]\s+/.test(line))line='- '+line.replace(/^[•●▪◦*–—]+\s+/,'');
+      cleaned.push(line);
+    }
+    var out=[];
+    for(var k=0;k<cleaned.length;k++){
+      var ln=cleaned[k], prev=out.length?out[out.length-1]:'';
+      if(prev!==''&&((/:$/.test(ln)&&ln.length<=60&&!/^- /.test(ln))||(/^- /.test(ln)&&!/^- /.test(prev)&&!/:$/.test(prev))))out.push('');
+      out.push(ln);
+    }
+    return out.join('\n').replace(/\n{3,}/g,'\n\n').trim();
+  }
+  function removeMetaValues(text, values){
+    var set=[];
+    (values||[]).forEach(function(v){
+      var key=(v||'').toLowerCase().replace(/^\s*[^a-z0-9]+/,'').replace(/[^a-z0-9]+/g,' ').trim();
+      if(key.length>1)set.push(key);
+    });
+    if(!text||!set.length)return text;
+    return text.split('\n').filter(function(line){
+      var key=line.toLowerCase().replace(/^\s*[-•*]+\s*/,'').replace(/[^a-z0-9]+/g,' ').trim();
+      return !key||set.indexOf(key)<0;
+    }).join('\n').replace(/\n{3,}/g,'\n\n').trim();
   }
   function detect(){
     var raw=paste.value.trim(); if(!raw){feedback.textContent='Paste a requirement first.';return;}
@@ -301,7 +337,7 @@ require('includes/menu.php');
     }
     if(chosen){fields.skill.value=chosen;fields.skill.dataset.autoDetected='1';}
     else {fields.skill.value='';fields.skill.dataset.autoDetected='0';}
-    var jobOnly=extractJobDescription(t);
+    var jobOnly=removeMetaValues(extractJobDescription(t),[title,loc,duration]);
     fields.description.value=jobOnly;
     if(!jobOnly){feedback.textContent='No clear job description found. Review the pasted text and enter the job description manually.';return;}
     var detected=[title,loc,duration,rate,client,email,type,chosen].filter(Boolean).length;
