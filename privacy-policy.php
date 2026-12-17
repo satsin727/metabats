@@ -9,6 +9,9 @@ $effectiveDate = "December 17, 2026";
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="robots" content="index,follow">
+<meta name="theme-color" content="#173b73">
+<link rel="icon" type="image/png" href="/images/tektrekkers_logo.png">
+<link rel="apple-touch-icon" href="/images/tektrekkers_logo.png">
 <title>Privacy Policy | BATs</title>
 <meta name="description" content="Privacy Policy for the BATs applicant tracking system by TekTrekkers Solutions Private Limited.">
 <style>
@@ -29,7 +32,7 @@ a{color:var(--brand)}.scope{background:#f2f6fc;border:1px solid #dce7f6;border-r
 </head>
 <body>
 <header class="site-header"><div class="header-inner">
-<a class="brand" href="/appxbats/">BATs <small>Applicant Tracking System</small></a>
+<a class="brand" href="/appxbats/" aria-label="TekTrekkers BATs home"><img src="/appxbats/logo.png" alt="TekTrekkers" style="display:block;max-width:220px;max-height:54px;width:auto;height:auto;object-fit:contain"></a>
 <nav aria-label="Legal navigation">
 <a href="/appxbats/">Home</a>
 <a class="active" href="/appxbats/privacy-policy.php">Privacy Policy</a>

@@ -5,7 +5,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Metahorizon Bench ATS</title>
+<title>Tektrekkers Bench ATS</title>
 
 <link href="css/bootstrap.min.css" rel="stylesheet">
 <link href="css/datepicker3.css" rel="stylesheet">
@@ -19,32 +19,51 @@
 </head>
 
 <body>
-	
-	<div class="row">
-		<div class="col-xs-10 col-xs-offset-1 col-sm-8 col-sm-offset-2 col-md-4 col-md-offset-4">
-			<div class="login-panel panel panel-default">
-				<div class="panel-heading">Log in</div>
-				<div class="panel-body">
-					<form action="admin.php?action=login" method="post" role="form">
-						<fieldset>
-							<div class="form-group">
-								<input class="form-control" placeholder="E-mail" name="username" type="email" autofocus="">
-							</div>
-							<div class="form-group">
-								<input class="form-control" placeholder="Password" name="password" type="password" value="">
-							</div>
-							<div class="checkbox">
-								<label>
-									<input name="remember" type="checkbox" value="Remember Me">Remember Me
-								</label>
-							</div>
-							<input class="btn btn-primary" type="submit" name="login" value="Login" />
-						</fieldset>
-					</form>
-				</div>
-			</div>
-		</div><!-- /.col-->
-	</div><!-- /.row -->	
+
+    <div class="row">
+        <div class="col-xs-10 col-xs-offset-1 col-sm-8 col-sm-offset-2 col-md-4 col-md-offset-4">
+
+            <!-- Logo / Company Name -->
+            <div class="text-center" style="margin-bottom: 20px;">
+                <img src="/images/tektrekkers_logo.png"
+                     alt="TekTrekkers"
+                     style="max-width: 200px; max-height: 80px; object-fit: contain;">
+
+                <h3 style="margin-top: 10px;">TekTrekkers Solutions</h3>
+            </div>
+
+            <!-- Login Box -->
+            <div class="login-panel panel panel-default">
+                <div class="panel-heading">Log in</div>
+                <div class="panel-body">
+                    <form action="admin.php?action=login" method="post" role="form">
+                        <fieldset>
+                            <div class="form-group">
+                                <input class="form-control" placeholder="E-mail"
+                                       name="username" type="email" autofocus>
+                            </div>
+
+                            <div class="form-group">
+                                <input class="form-control" placeholder="Password"
+                                       name="password" type="password">
+                            </div>
+
+                            <div class="checkbox">
+                                <label>
+                                    <input name="remember" type="checkbox"
+                                           value="Remember Me"> Remember Me
+                                </label>
+                            </div>
+
+                            <input class="btn btn-primary" type="submit"
+                                   name="login" value="Login">
+                        </fieldset>
+                    </form>
+                </div>
+            </div>
+
+        </div>
+    </div>
 	
 		
 
