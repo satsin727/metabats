@@ -25,7 +25,7 @@
 
             <!-- Logo / Company Name -->
             <div class="text-center" style="margin-bottom: 20px;">
-                <img src="/images/tektrekkers_logo.png"
+                <img src="/appxbats/images/tektrekkers_logo.png"
                      alt="TekTrekkers"
                      style="max-width: 200px; max-height: 80px; object-fit: contain;">
 
