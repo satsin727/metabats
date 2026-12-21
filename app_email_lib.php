@@ -325,6 +325,25 @@ function aea_parse_emails($raw, string $label): string {
     return implode(', ', array_values($out));
 }
 
+/** Parse template default To/CC/BCC. Each item can be an email or a placeholder like {{sm_email}}. */
+function aea_parse_template_emails($raw, string $label): string {
+    $out = [];
+    foreach (preg_split('/[;,\r\n]+/', (string)$raw) as $v) {
+        $v = trim($v);
+        if ($v === '') continue;
+        if (preg_match('/^\{\{\s*[a-zA-Z_]+\s*\}\}$/', $v)) {
+            $v = preg_replace('/\s+/', '', $v);
+            $out[$v] = $v;
+            continue;
+        }
+        if (!filter_var($v, FILTER_VALIDATE_EMAIL) || strlen($v) > 254) {
+            throw new RuntimeException('Invalid email or placeholder in ' . $label . ': ' . $v . '. Use an email address or a placeholder such as {{sm_email}}.');
+        }
+        $out[strtolower($v)] = $v;
+    }
+    return implode(', ', array_values($out));
+}
+
 /* --------------------------------------------------------------- text utils */
 
 function aea_clean_html(string $html): string {
@@ -662,13 +681,18 @@ function aea_placeholders(array $ctx, bool $html): array {
     ];
 }
 
-/** Default To, CC and BCC saved on a template (empty when not set). */
-function aea_template_defaults(array $tpl): array {
+/** Default To, CC and BCC saved on a template (empty when not set). Placeholders are filled from $ctx when given. */
+function aea_template_defaults(array $tpl, ?array $ctx = null): array {
     $out = ['to' => '', 'cc' => '', 'bcc' => ''];
     $map = ['to' => 'default_to', 'cc' => 'default_cc', 'bcc' => 'default_bcc'];
+    $ph = $ctx !== null ? aea_placeholders($ctx, false) : [];
     foreach ($map as $key => $col) {
         $raw = trim((string)($tpl[$col] ?? ''));
         if ($raw === '') continue;
+        if ($ph) {
+            $raw = trim(html_entity_decode(strtr($raw, $ph), ENT_QUOTES, 'UTF-8'));
+            if ($raw === '') continue;
+        }
         try {
             $v = aea_parse_emails($raw, 'template default ' . strtoupper($key));
         } catch (Throwable $e) {
@@ -951,7 +975,7 @@ function aea_create_draft_for_app(int $appId, ?int $smUid = null): int {
 
     $settings = aea_settings();
     $tpl = aea_default_template((int)($settings['default_template_id'] ?? 0));
-    $tplDef = $tpl ? aea_template_defaults($tpl) : ['to' => '', 'cc' => '', 'bcc' => ''];
+    $tplDef = $tpl ? aea_template_defaults($tpl, $ctx) : ['to' => '', 'cc' => '', 'bcc' => ''];
 
     $to = trim((string)($ctx['cm_email'] ?? ''));
     if ($to === '0') $to = '';
@@ -996,6 +1020,14 @@ function aea_create_draft_for_app(int $appId, ?int $smUid = null): int {
 
     $createdBy = !empty($_SESSION['id']) ? (int)$_SESSION['id'] : $smUid;
     $sendMethod = (($settings['default_send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
+    // The SMTP From is the default From when SMTP is the send method or no Gmail From is available.
+    if ($sendMethod === 'smtp' || ($from === '' && aea_smtp_configured())) {
+        [$smtpDefaultFrom] = aea_smtp_sender();
+        if ($smtpDefaultFrom !== '' && filter_var($smtpDefaultFrom, FILTER_VALIDATE_EMAIL)) {
+            $from = $smtpDefaultFrom;
+            $sendMethod = 'smtp';
+        }
+    }
     $now = aea_now();
     $db->prepare("INSERT INTO aea_drafts (app_id, reqid, consultant_id, sm_uid, created_by, from_email, to_email, cc_emails, bcc_emails, subject, body, template_id, send_method, status, created_at, updated_at)
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)")
@@ -1167,6 +1199,15 @@ function aea_smtp_configured(): bool {
         && trim((string)($s['smtp_password_enc'] ?? '')) !== '';
 }
 
+/** Pick the send method for a draft: SMTP when selected, or when the Gmail From is not connected and SMTP is ready. */
+function aea_resolve_send_method(array $draft): string {
+    if (($draft['send_method'] ?? 'gmail') === 'smtp') return 'smtp';
+    $from = trim((string)($draft['from_email'] ?? ''));
+    if ($from !== '' && aea_token_row_by_email($from)) return 'gmail';
+    if (aea_smtp_configured()) return 'smtp';
+    return 'gmail';
+}
+
 /** Send one draft through SMTP using the SMTP settings. Returns ['id' => ..., 'sent_at' => ...]. */
 function aea_send_draft_smtp(int $draftId, bool $resend = false): array {
     $db = aea_db();
@@ -1252,11 +1293,11 @@ function aea_send_draft_smtp(int $draftId, bool $resend = false): array {
     $now = aea_now();
     $msgId = substr((string)$mail->getLastMessageID(), 0, 100);
     if ($resend) {
-        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, last_error = NULL, updated_at = ? WHERE id = ?")
-           ->execute([$now, $msgId, $now, $draftId]);
+        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, from_email = ?, send_method = 'smtp', last_error = NULL, updated_at = ? WHERE id = ?")
+           ->execute([$now, $msgId, $fromEmail, $now, $draftId]);
     } else {
-        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
-           ->execute([$now, $msgId, $now, $draftId]);
+        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, from_email = ?, send_method = 'smtp', last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
+           ->execute([$now, $msgId, $fromEmail, $now, $draftId]);
     }
     return ['id' => $msgId, 'sent_at' => $now];
 }
@@ -1272,7 +1313,7 @@ function aea_send_draft(int $draftId, bool $resend = false): array {
     if (!aea_attachments($draftId)) {
         throw new RuntimeException('Upload a resume before sending this email.');
     }
-    if (($draft['send_method'] ?? 'gmail') === 'smtp') {
+    if (aea_resolve_send_method($draft) === 'smtp') {
         return aea_send_draft_smtp($draftId, $resend);
     }
     $fromEmail = trim((string)$draft['from_email']);

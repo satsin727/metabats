@@ -177,6 +177,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($from !== '' && !filter_var($from, FILTER_VALIDATE_EMAIL)) throw new RuntimeException('Invalid From email address.');
             $sendMethod = (string)($_POST['send_method'] ?? 'gmail');
             if (!in_array($sendMethod, ['gmail', 'smtp'], true)) $sendMethod = 'gmail';
+            if ($sendMethod === 'smtp' && aea_smtp_configured()) {
+                [$smtpFromEmail] = aea_smtp_sender();
+                $from = $smtpFromEmail;
+            }
             $to = aea_parse_emails((string)($_POST['to_email'] ?? ''), 'To');
             if (strpos($to, ',') !== false) throw new RuntimeException('Only one To address is allowed.');
             $cc = aea_parse_emails((string)($_POST['cc_emails'] ?? ''), 'CC');
@@ -189,6 +193,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($op === 'review' || $op === 'send') {
                 if ($sendMethod === 'smtp') {
                     if (!aea_smtp_configured()) throw new RuntimeException('SMTP is not configured. Save the SMTP server, From email and password in Settings, or choose Gmail API.');
+                    [$smtpFromEmail] = aea_smtp_sender();
+                    $from = $smtpFromEmail;
+                } elseif ($from === '' && aea_smtp_configured()) {
+                    // Default From is the SMTP From when no Gmail account is selected.
+                    $sendMethod = 'smtp';
+                    [$smtpFromEmail] = aea_smtp_sender();
+                    $from = $smtpFromEmail;
                 } elseif ($from === '') {
                     throw new RuntimeException('Select a From Gmail address before continuing.');
                 }
@@ -231,7 +242,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ctx = aea_draft_context((int)$draft['app_id']);
             if (!$ctx) throw new RuntimeException('Application details were not found for this draft.');
             [$newSubject, $newBody] = aea_render_template($tpl, $ctx);
-            $defs = aea_template_defaults($tpl);
+            $defs = aea_template_defaults($tpl, $ctx);
             $toEmail = (string)($draft['to_email'] ?? '');
             $ccEmails = (string)($draft['cc_emails'] ?? '');
             $bccEmails = (string)($draft['bcc_emails'] ?? '');
@@ -290,7 +301,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $ctx = aea_draft_context((int)$draft['app_id']);
                     if (!$ctx) { $skipped++; continue; }
                     [$newSubject, $newBody] = aea_render_template($tpl, $ctx);
-                    $defs = aea_template_defaults($tpl);
+                    $defs = aea_template_defaults($tpl, $ctx);
                     $toEmail = (string)($draft['to_email'] ?? '');
                     $ccEmails = (string)($draft['cc_emails'] ?? '');
                     $bccEmails = (string)($draft['bcc_emails'] ?? '');
@@ -357,10 +368,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             if (strlen($name) > 150) throw new RuntimeException('Template name must be 150 characters or fewer.');
             if (strlen($subject) > 255) throw new RuntimeException('Template subject must be 255 characters or fewer.');
-            $defTo = aea_parse_emails((string)($_POST['default_to'] ?? ''), 'default To');
-            if (strpos($defTo, ',') !== false) throw new RuntimeException('Only one default To address is allowed in a template.');
-            $defCc = aea_parse_emails((string)($_POST['default_cc'] ?? ''), 'default CC');
-            $defBcc = aea_parse_emails((string)($_POST['default_bcc'] ?? ''), 'default BCC');
+            $defTo = aea_parse_template_emails((string)($_POST['default_to'] ?? ''), 'default To');
+            if (strpos($defTo, ',') !== false) throw new RuntimeException('Only one default To address or placeholder is allowed in a template.');
+            $defCc = aea_parse_template_emails((string)($_POST['default_cc'] ?? ''), 'default CC');
+            $defBcc = aea_parse_template_emails((string)($_POST['default_bcc'] ?? ''), 'default BCC');
             $isDefault = !empty($_POST['is_default']) ? 1 : 0;
             $active = (isset($_POST['active']) || $tid === 0) ? 1 : 0;
             $now = aea_now();
@@ -1044,7 +1055,7 @@ require __DIR__ . '/includes/menu.php';
             $atts = aea_attachments($draftId);
             $consultantName = trim(($draft['cfname'] ?? '') . ' ' . ($draft['cmname'] ?? '') . ' ' . ($draft['clname'] ?? ''));
             [$smtpFromDisp, $smtpFromNameDisp] = aea_smtp_sender();
-            $editMethod = (($draft['send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
+            $editMethod = aea_resolve_send_method($draft);
             $activeTokenEmails = [];
             foreach ($tokens as $t) { if ((int)$t['active'] === 1) $activeTokenEmails[strtolower($t['email'])] = $t; }
             $resumeRel = '';
@@ -1229,7 +1240,7 @@ require __DIR__ . '/includes/menu.php';
             $consultantName = trim(($draft['cfname'] ?? '') . ' ' . ($draft['cmname'] ?? '') . ' ' . ($draft['clname'] ?? ''));
             $status = (string)$draft['status'];
             $cls = $status === 'sent' ? 'aea-sent' : ($status === 'failed' ? 'aea-failed' : 'aea-draft');
-            $reviewMethod = (($draft['send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
+            $reviewMethod = aea_resolve_send_method($draft);
             if ($reviewMethod === 'smtp') { [$reviewFrom] = aea_smtp_sender(); } else { $reviewFrom = (string)($draft['from_email'] ?? ''); }
             $visibleIds = aea_visible_draft_ids($user, $canSeeAll);
             $pos = array_search($draftId, $visibleIds, true);
@@ -1354,17 +1365,17 @@ require __DIR__ . '/includes/menu.php';
                         <div class="aea-field">
                             <label for="aea_tpl_to">Default To</label>
                             <input type="text" id="aea_tpl_to" name="default_to" value="<?= aea_h($editing['default_to'] ?? '') ?>" placeholder="name@example.com">
-                            <span class="muted">Used as To for new drafts from this template. Leave blank to use the consultant marketing email.</span>
+                            <span class="muted">Used as To for new drafts from this template. Leave blank to use the consultant marketing email. You can use a placeholder such as {{sm_email}}.</span>
                         </div>
                         <div class="aea-field">
                             <label for="aea_tpl_cc">Default CC</label>
                             <input type="text" id="aea_tpl_cc" name="default_cc" value="<?= aea_h($editing['default_cc'] ?? '') ?>" placeholder="email1@example.com, email2@example.com">
-                            <span class="muted">Separate emails with commas. Leave blank to use the default CC group.</span>
+                            <span class="muted">Separate emails with commas. You can use placeholders such as {{sm_email}} or {{consultant_email}}. Leave blank to use the default CC group.</span>
                         </div>
                         <div class="aea-field">
                             <label for="aea_tpl_bcc">Default BCC</label>
                             <input type="text" id="aea_tpl_bcc" name="default_bcc" value="<?= aea_h($editing['default_bcc'] ?? '') ?>" placeholder="email@example.com">
-                            <span class="muted">Added to BCC for new drafts from this template. The SM email is always added to BCC.</span>
+                            <span class="muted">Separate emails with commas. You can use placeholders such as {{sm_email}} or {{consultant_email}}. Added to BCC for new drafts from this template. The SM email is always added to BCC.</span>
                         </div>
                     </div>
                     <div class="aea-field">
