@@ -42,6 +42,16 @@ if ($page === 'req_preview') {
             if (trim($v) === '') continue;
             $html .= '<tr><th>' . aea_h($k) . '</th><td>' . aea_h($v) . '</td></tr>';
         }
+        $pvAtts = aea_attachments((int)$draft['id']);
+        if ($pvAtts) {
+            $html .= '<tr><th>Resume</th><td>';
+            foreach ($pvAtts as $att) {
+                $aid = (int)$att['id'];
+                $html .= '<div><a href="admin.php?action=appemail&amp;page=resume&amp;id=' . $aid . '" target="_blank" rel="noopener">' . aea_h($att['file_name']) . '</a> '
+                    . '<a href="admin.php?action=appemail&amp;page=resume&amp;id=' . $aid . '&amp;dl=1">Download</a></div>';
+            }
+            $html .= '</td></tr>';
+        }
         $html .= '</table></div>';
         $jdValues = [
             aea_clean_text_value($draft['job_title'] ?? ''),
@@ -57,6 +67,35 @@ if ($page === 'req_preview') {
         echo json_encode(['ok' => true, 'title' => (string)($draft['job_title'] ?? 'Requirement'), 'html' => $html]);
     } catch (Throwable $e) {
         echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
+    }
+    exit;
+}
+
+/* ------------------------------------------------ Resume view / download */
+if ($page === 'resume') {
+    try {
+        $att = aea_attachment((int)($_GET['id'] ?? 0));
+        if (!$att) throw new RuntimeException('Resume not found.');
+        $draft = aea_draft((int)$att['draft_id']);
+        if (!$draft) throw new RuntimeException('Draft not found for this resume.');
+        if (!aea_can_edit($user, $draft)) throw new RuntimeException('You cannot open this resume.');
+        $data = aea_attachment_bytes($att);
+        $name = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', (string)$att['file_name']);
+        if ($name === '' || $name === null) $name = 'resume';
+        $mime = preg_replace('~[^A-Za-z0-9/+.-]~', '', (string)($att['mime_type'] ?: 'application/octet-stream'));
+        if ($mime === '') $mime = 'application/octet-stream';
+        while (ob_get_level() > 0) { ob_end_clean(); }
+        header('Content-Type: ' . $mime);
+        header('Content-Length: ' . strlen($data));
+        header('Content-Disposition: ' . (!empty($_GET['dl']) ? 'attachment' : 'inline') . '; filename="' . $name . '"');
+        header('X-Content-Type-Options: nosniff');
+        header('Cache-Control: private, no-store, max-age=0');
+        echo $data;
+    } catch (Throwable $e) {
+        while (ob_get_level() > 0) { ob_end_clean(); }
+        http_response_code(404);
+        header('Content-Type: text/plain; charset=utf-8');
+        echo $e->getMessage();
     }
     exit;
 }
@@ -98,8 +137,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['op'] ?? '') === 'a
             throw new RuntimeException('Choose a resume file first.');
         }
         aea_handle_upload($id);
-        $names = array_map(static function ($a) { return (string)$a['file_name']; }, aea_attachments($id));
-        echo json_encode(['ok' => true, 'names' => $names]);
+        $atts = aea_attachments($id);
+        $names = array_map(static function ($a) { return (string)$a['file_name']; }, $atts);
+        $list = array_map(static function ($a) { return ['id' => (int)$a['id'], 'name' => (string)$a['file_name']]; }, $atts);
+        echo json_encode(['ok' => true, 'names' => $names, 'atts' => $list]);
     } catch (Throwable $e) {
         echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
     }
@@ -777,7 +818,12 @@ require __DIR__ . '/includes/menu.php';
                                     $cname = trim(($d['cfname'] ?? '') . ' ' . ($d['cmname'] ?? '') . ' ' . ($d['clname'] ?? ''));
                                     $selectable = $status !== 'sent' && aea_can_edit($user, $d);
                                     $rowAtts = $draftAtts[(int)$d['id']] ?? [];
-                                    $attNames = array_map(static function ($a) { return (string)$a['file_name']; }, $rowAtts);
+                                    $attLinks = '';
+                                    foreach ($rowAtts as $att) {
+                                        $aid = (int)$att['id'];
+                                        $attLinks .= '<div><a href="admin.php?action=appemail&amp;page=resume&amp;id=' . $aid . '" target="_blank" rel="noopener">' . aea_h($att['file_name']) . '</a> '
+                                            . '<a href="admin.php?action=appemail&amp;page=resume&amp;id=' . $aid . '&amp;dl=1">Download</a></div>';
+                                    }
                                 ?>
                                     <tr>
                                         <td><?php if ($selectable): ?><input type="checkbox" name="draft_ids[]" value="<?= (int)$d['id'] ?>" class="aea-draft-check" aria-label="Select draft <?= (int)$d['id'] ?>"><?php endif; ?></td>
@@ -797,7 +843,7 @@ require __DIR__ . '/includes/menu.php';
                                             <?php if ($selectable): ?>
                                                 <label class="btn btn-xs btn-default aea-upload-btn">Upload Resume<input type="file" class="aea-resume-input" data-draft="<?= (int)$d['id'] ?>" accept=".pdf,.doc,.docx,.rtf,.txt,.odt" style="display:none;"></label>
                                             <?php endif; ?>
-                                            <div class="aea-resume-status muted" data-draft="<?= (int)$d['id'] ?>"><?= $attNames ? 'Resume added: ' . aea_h(implode(', ', $attNames)) : 'No resume' ?></div>
+                                            <div class="aea-resume-status muted" data-draft="<?= (int)$d['id'] ?>"><?= $attLinks !== '' ? '<div>Resume added:</div>' . $attLinks : 'No resume' ?></div>
                                         </td>
                                         <td class="aea-status-cell">
                                             <span class="aea-label <?= $cls ?>"><?= aea_h($statusLabel) ?></span>
@@ -997,9 +1043,27 @@ require __DIR__ . '/includes/menu.php';
                                     .then(function(res){
                                         if (!res || !res.ok) throw new Error((res && res.error) || 'Upload failed.');
                                         if (cell) {
-                                            cell.textContent = 'Resume added: ' + (res.names || []).join(', ');
+                                            cell.innerHTML = '';
                                             cell.className = 'aea-resume-status';
                                             cell.style.color = '#1e7e34';
+                                            var head = document.createElement('div');
+                                            head.textContent = 'Resume added:';
+                                            cell.appendChild(head);
+                                            (res.atts || []).forEach(function(a){
+                                                var line = document.createElement('div');
+                                                var view = document.createElement('a');
+                                                view.href = 'admin.php?action=appemail&page=resume&id=' + encodeURIComponent(a.id);
+                                                view.target = '_blank';
+                                                view.rel = 'noopener';
+                                                view.textContent = a.name;
+                                                line.appendChild(view);
+                                                line.appendChild(document.createTextNode(' '));
+                                                var dl = document.createElement('a');
+                                                dl.href = 'admin.php?action=appemail&page=resume&id=' + encodeURIComponent(a.id) + '&dl=1';
+                                                dl.textContent = 'Download';
+                                                line.appendChild(dl);
+                                                cell.appendChild(line);
+                                            });
                                         }
                                     })
                                     .catch(function(err){
@@ -1188,6 +1252,8 @@ require __DIR__ . '/includes/menu.php';
                                         </label>
                                         &nbsp; <strong><?= aea_h($a['file_name']) ?></strong>
                                         <span class="muted">(<?= number_format(((int)$a['size_bytes']) / 1024, 1) ?> KB<?= $a['source'] === 'consultant' ? ', consultant resume' : '' ?>)</span>
+                                        &nbsp; <a href="admin.php?action=appemail&amp;page=resume&amp;id=<?= (int)$a['id'] ?>" target="_blank" rel="noopener">View</a>
+                                        &nbsp; <a href="admin.php?action=appemail&amp;page=resume&amp;id=<?= (int)$a['id'] ?>&amp;dl=1">Download</a>
                                     </div>
                                 <?php endforeach; ?>
                             </div>
@@ -1286,7 +1352,9 @@ require __DIR__ . '/includes/menu.php';
                         <tr><th>Attachments</th><td>
                             <?php if ($atts): ?>
                                 <?php foreach ($atts as $a): ?>
-                                    <div><?= aea_h($a['file_name']) ?> <span class="muted">(<?= number_format(((int)$a['size_bytes']) / 1024, 1) ?> KB)</span></div>
+                                    <div><?= aea_h($a['file_name']) ?> <span class="muted">(<?= number_format(((int)$a['size_bytes']) / 1024, 1) ?> KB)</span>
+                                        &nbsp; <a href="admin.php?action=appemail&amp;page=resume&amp;id=<?= (int)$a['id'] ?>" target="_blank" rel="noopener">View</a>
+                                        &nbsp; <a href="admin.php?action=appemail&amp;page=resume&amp;id=<?= (int)$a['id'] ?>&amp;dl=1">Download</a></div>
                                 <?php endforeach; ?>
                             <?php else: ?>
                                 <span class="muted">No attachment</span>

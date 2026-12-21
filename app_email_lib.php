@@ -225,6 +225,7 @@ function aea_schema(): void {
         ['aea_templates', 'default_to', "ALTER TABLE aea_templates ADD COLUMN default_to VARCHAR(254) NOT NULL DEFAULT ''"],
         ['aea_templates', 'default_cc', 'ALTER TABLE aea_templates ADD COLUMN default_cc TEXT NULL'],
         ['aea_templates', 'default_bcc', 'ALTER TABLE aea_templates ADD COLUMN default_bcc TEXT NULL'],
+        ['aea_attachments', 'data', 'ALTER TABLE aea_attachments ADD COLUMN data MEDIUMBLOB NULL'],
     ];
     foreach ($alters as $alt) {
         try {
@@ -937,9 +938,44 @@ function aea_can_edit(array $user, array $draft): bool {
 }
 
 function aea_attachments(int $draftId): array {
-    $q = aea_db()->prepare('SELECT * FROM aea_attachments WHERE draft_id = ? ORDER BY id');
+    $q = aea_db()->prepare('SELECT id, draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at FROM aea_attachments WHERE draft_id = ? ORDER BY id');
     $q->execute([$draftId]);
     return $q->fetchAll();
+}
+
+function aea_attachment(int $attId): ?array {
+    $q = aea_db()->prepare('SELECT id, draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at FROM aea_attachments WHERE id = ? LIMIT 1');
+    $q->execute([$attId]);
+    return $q->fetch() ?: null;
+}
+
+/**
+ * Resume bytes for view, download and send. The file on disk is used first,
+ * then the copy stored in the database. The database copy keeps the resume
+ * available on any server that uses the same database.
+ */
+function aea_attachment_bytes(array $a): string {
+    $rel = ltrim(str_replace('\\', '/', (string)($a['stored_path'] ?? '')), '/');
+    if ($rel !== '' && strpos($rel, '..') === false) {
+        $abs = __DIR__ . '/' . $rel;
+        if (is_file($abs)) {
+            $data = @file_get_contents($abs);
+            if ($data !== false && $data !== '') {
+                try {
+                    $st = aea_db()->prepare('UPDATE aea_attachments SET data = ? WHERE id = ? AND data IS NULL');
+                    $st->bindValue(1, $data, PDO::PARAM_LOB);
+                    $st->bindValue(2, (int)$a['id'], PDO::PARAM_INT);
+                    $st->execute();
+                } catch (Throwable $e) { /* keep going */ }
+                return $data;
+            }
+        }
+    }
+    $q = aea_db()->prepare('SELECT data FROM aea_attachments WHERE id = ? LIMIT 1');
+    $q->execute([(int)$a['id']]);
+    $blob = $q->fetchColumn();
+    if ($blob !== false && $blob !== null && $blob !== '') return (string)$blob;
+    throw new RuntimeException('Attachment file is missing: ' . (string)($a['file_name'] ?? ''));
 }
 
 function aea_mime_type(string $path, string $name): string {
@@ -1065,8 +1101,18 @@ function aea_handle_upload(int $draftId): void {
     }
     $safeName = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', basename($orig));
     if ($safeName === '' || $safeName === null) $safeName = 'resume.' . $ext;
-    aea_db()->prepare('INSERT INTO aea_attachments (draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at) VALUES (?,?,?,?,?,?,?)')
-       ->execute([$draftId, $safeName, $stored, aea_mime_type(__DIR__ . '/' . $stored, $safeName), $size, 'upload', aea_now()]);
+    $bytes = @file_get_contents((string)$f['tmp_name']);
+    if ($bytes === false) $bytes = '';
+    $st = aea_db()->prepare('INSERT INTO aea_attachments (draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at, data) VALUES (?,?,?,?,?,?,?,?)');
+    $st->bindValue(1, $draftId, PDO::PARAM_INT);
+    $st->bindValue(2, $safeName);
+    $st->bindValue(3, $stored);
+    $st->bindValue(4, aea_mime_type(__DIR__ . '/' . $stored, $safeName));
+    $st->bindValue(5, $size, PDO::PARAM_INT);
+    $st->bindValue(6, 'upload');
+    $st->bindValue(7, aea_now());
+    $st->bindValue(8, $bytes, $bytes === '' ? PDO::PARAM_NULL : PDO::PARAM_LOB);
+    $st->execute();
 }
 
 function aea_attach_consultant_resume(int $draftId, int $consultantId): void {
@@ -1086,8 +1132,18 @@ function aea_attach_consultant_resume(int $draftId, int $consultantId): void {
     $ext = strtolower(pathinfo($resume, PATHINFO_EXTENSION));
     $name = trim(($c['cfname'] ?? '') . ' ' . ($c['clname'] ?? '')) . ' Resume' . ($ext ? '.' . $ext : '');
     $name = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', $name);
-    aea_db()->prepare('INSERT INTO aea_attachments (draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at) VALUES (?,?,?,?,?,?,?)')
-       ->execute([$draftId, $name, $rel, aea_mime_type($abs, $name), (int)filesize($abs), 'consultant', aea_now()]);
+    $bytes = @file_get_contents($abs);
+    if ($bytes === false) $bytes = '';
+    $st = aea_db()->prepare('INSERT INTO aea_attachments (draft_id, file_name, stored_path, mime_type, size_bytes, source, created_at, data) VALUES (?,?,?,?,?,?,?,?)');
+    $st->bindValue(1, $draftId, PDO::PARAM_INT);
+    $st->bindValue(2, $name);
+    $st->bindValue(3, $rel);
+    $st->bindValue(4, aea_mime_type($abs, $name));
+    $st->bindValue(5, (int)filesize($abs), PDO::PARAM_INT);
+    $st->bindValue(6, 'consultant');
+    $st->bindValue(7, aea_now());
+    $st->bindValue(8, $bytes, $bytes === '' ? PDO::PARAM_NULL : PDO::PARAM_LOB);
+    $st->execute();
 }
 
 function aea_delete_attachment(int $draftId, int $attId): void {
@@ -1165,11 +1221,7 @@ function aea_build_raw(array $draft, array $attachments, string $fromName = ''):
     if ($hasAtt) {
         foreach ($attachments as $a) {
             $rel = ltrim(str_replace('\\', '/', (string)$a['stored_path']), '/');
-            if (strpos($rel, '..') !== false) throw new RuntimeException('Invalid attachment path.');
-            $abs = __DIR__ . '/' . $rel;
-            if (!is_file($abs)) throw new RuntimeException('Attachment file is missing: ' . $a['file_name']);
-            $data = file_get_contents($abs);
-            if ($data === false) throw new RuntimeException('Could not read attachment: ' . $a['file_name']);
+            $data = aea_attachment_bytes($a);
             $safeName = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', (string)$a['file_name']);
             if ($safeName === '' || $safeName === null) $safeName = 'attachment.bin';
             $mime = preg_replace('~[^A-Za-z0-9/+.-]~', '', (string)($a['mime_type'] ?: 'application/octet-stream'));
@@ -1271,12 +1323,11 @@ function aea_send_draft_smtp(int $draftId, bool $resend = false): array {
         $mail->AltBody = $plain;
         foreach (aea_attachments($draftId) as $a) {
             $rel = ltrim(str_replace('\\', '/', (string)$a['stored_path']), '/');
-            if (strpos($rel, '..') !== false) throw new RuntimeException('Invalid attachment path.');
-            $abs = __DIR__ . '/' . $rel;
-            if (!is_file($abs)) throw new RuntimeException('Attachment file is missing: ' . $a['file_name']);
+            $data = aea_attachment_bytes($a);
             $safeName = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', (string)$a['file_name']);
             if ($safeName === '' || $safeName === null) $safeName = 'attachment.bin';
-            $mail->addAttachment($abs, $safeName);
+            $mime = preg_replace('~[^A-Za-z0-9/+.-]~', '', (string)($a['mime_type'] ?: 'application/octet-stream'));
+            $mail->addStringAttachment($data, $safeName, 'base64', $mime);
         }
         $mail->send();
     } catch (Throwable $e) {
