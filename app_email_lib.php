@@ -123,6 +123,14 @@ function aea_schema(): void {
             default_template_id INT NOT NULL DEFAULT 0,
             google_client_id VARCHAR(255) NOT NULL DEFAULT '',
             google_client_secret_enc TEXT NULL,
+            smtp_host VARCHAR(150) NOT NULL DEFAULT '',
+            smtp_port INT NOT NULL DEFAULT 587,
+            smtp_secure VARCHAR(10) NOT NULL DEFAULT 'tls',
+            smtp_username VARCHAR(254) NOT NULL DEFAULT '',
+            smtp_password_enc TEXT NULL,
+            smtp_from_email VARCHAR(254) NOT NULL DEFAULT '',
+            smtp_from_name VARCHAR(150) NOT NULL DEFAULT '',
+            default_send_method VARCHAR(10) NOT NULL DEFAULT 'gmail',
             updated_by INT NULL,
             updated_at DATETIME NULL
         ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
@@ -173,6 +181,7 @@ function aea_schema(): void {
             subject VARCHAR(255) NOT NULL DEFAULT '',
             body MEDIUMTEXT NULL,
             template_id INT NOT NULL DEFAULT 0,
+            send_method VARCHAR(10) NOT NULL DEFAULT 'gmail',
             status VARCHAR(20) NOT NULL DEFAULT 'draft',
             sent_at DATETIME NULL,
             gmail_message_id VARCHAR(100) NULL,
@@ -199,12 +208,26 @@ function aea_schema(): void {
         try { $db->exec($sql); }
         catch (Throwable $e) { error_log('aea_schema: ' . $e->getMessage()); }
     }
-    try {
-        if (!(bool)$db->query("SHOW COLUMNS FROM aea_settings LIKE 'default_cc_group_id'")->fetch()) {
-            $db->exec('ALTER TABLE aea_settings ADD COLUMN default_cc_group_id INT NOT NULL DEFAULT 0');
+    $alters = [
+        ['aea_settings', 'default_cc_group_id', 'ALTER TABLE aea_settings ADD COLUMN default_cc_group_id INT NOT NULL DEFAULT 0'],
+        ['aea_settings', 'smtp_host', "ALTER TABLE aea_settings ADD COLUMN smtp_host VARCHAR(150) NOT NULL DEFAULT ''"],
+        ['aea_settings', 'smtp_port', 'ALTER TABLE aea_settings ADD COLUMN smtp_port INT NOT NULL DEFAULT 587'],
+        ['aea_settings', 'smtp_secure', "ALTER TABLE aea_settings ADD COLUMN smtp_secure VARCHAR(10) NOT NULL DEFAULT 'tls'"],
+        ['aea_settings', 'smtp_username', "ALTER TABLE aea_settings ADD COLUMN smtp_username VARCHAR(254) NOT NULL DEFAULT ''"],
+        ['aea_settings', 'smtp_password_enc', 'ALTER TABLE aea_settings ADD COLUMN smtp_password_enc TEXT NULL'],
+        ['aea_settings', 'smtp_from_email', "ALTER TABLE aea_settings ADD COLUMN smtp_from_email VARCHAR(254) NOT NULL DEFAULT ''"],
+        ['aea_settings', 'smtp_from_name', "ALTER TABLE aea_settings ADD COLUMN smtp_from_name VARCHAR(150) NOT NULL DEFAULT ''"],
+        ['aea_settings', 'default_send_method', "ALTER TABLE aea_settings ADD COLUMN default_send_method VARCHAR(10) NOT NULL DEFAULT 'gmail'"],
+        ['aea_drafts', 'send_method', "ALTER TABLE aea_drafts ADD COLUMN send_method VARCHAR(10) NOT NULL DEFAULT 'gmail'"],
+    ];
+    foreach ($alters as $alt) {
+        try {
+            $chk = $db->prepare('SHOW COLUMNS FROM ' . $alt[0] . ' LIKE ?');
+            $chk->execute([$alt[1]]);
+            if (!$chk->fetch()) $db->exec($alt[2]);
+        } catch (Throwable $e) {
+            error_log('aea_schema col ' . $alt[1] . ': ' . $e->getMessage());
         }
-    } catch (Throwable $e) {
-        error_log('aea_schema col: ' . $e->getMessage());
     }
     try {
         if ((int)$db->query('SELECT COUNT(*) FROM aea_settings')->fetchColumn() === 0) {
@@ -307,10 +330,126 @@ function aea_clean_html(string $html): string {
 }
 
 /** Build the lookup map of field values already shown in the email header. */
+function aea_norm_key(string $s): string {
+    return strtolower(trim((string)preg_replace('/[^a-z0-9]+/i', ' ', $s)));
+}
+
+/** Remove emoji, pictographs, replacement characters and leading decorative marks from one line. */
+function aea_remove_jd_symbols(string $s): string {
+    $s = str_replace(["\xC2\xA0", "\xE2\x80\x8B", "\xE2\x80\x8C", "\xE2\x80\x8D", "\xEF\xBB\xBF"], ' ', $s);
+    $s = (string)preg_replace('/[\x{1F000}-\x{1FAFF}\x{2190}-\x{21FF}\x{2300}-\x{23FF}\x{2460}-\x{24FF}\x{25A0}-\x{27BF}\x{2B00}-\x{2BFF}\x{FE00}-\x{FE0F}\x{200D}\x{20E3}\x{FFFD}\x{FFFC}\x{E000}-\x{F8FF}\x{00A9}\x{00AE}\x{2122}]/u', '', $s);
+    $s = ltrim($s, " \t?\xBF!*#~>\xBB\xAB|");
+    return (string)$s;
+}
+
+/** Clean a header value (title, location, duration, client) for the email. */
+function aea_clean_text_value($v): string {
+    $v = aea_remove_jd_symbols((string)$v);
+    $v = (string)preg_replace('/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', '', $v);
+    $v = (string)preg_replace('/(?:\+?\d{1,3}[\s.\-]?)?(?:\(?\d{2,4}\)?[\s.\-]?)?\d{3}[\s.\-]\d{4}\b/', '', $v);
+    $v = (string)preg_replace('/(?<!\d)\d{10,15}(?!\d)/', '', $v);
+    $v = (string)preg_replace('/\s+/u', ' ', $v);
+    return trim($v, " \t\n\r\0\x0B-\xE2\x80\x93\xE2\x80\x94:|,;/");
+}
+
+/** True when a line talks about pay rate, salary or money. */
+function aea_is_rate_line(string $line): bool {
+    if (preg_match('/\b(?:pay\s*rate|hourly\s*rate|daily\s*rate|monthly\s*rate|annual\s*rate|bill(?:ing)?\s*rate|target\s*rate|rates?|salary|salaries|compensation|remuneration|ctc)\b/i', $line)) return true;
+    if (preg_match('/[$\x{20AC}\x{00A3}\x{20B9}]\s*\d/u', $line)) return true;
+    if (preg_match('/\b(?:usd|eur|gbp|inr|cad|aud)\s*\d/i', $line)) return true;
+    if (preg_match('/\b\d+(?:[.,]\d+)?\s*[kK]?\s*(?:\/|per\s*)\s*(?:hr|hour|hours|month|year|annum|yr)\b/i', $line)) return true;
+    if (preg_match('/\b\d+\s*(?:[-\x{2013}]|to)\s*\d+\s*(?:\/?\s*(?:hr|hour|usd|dollars?|per\s*hour))\b/iu', $line)) return true;
+    return false;
+}
+
+/** True when a line has an email address or phone number. */
+function aea_is_contact_line(string $line): bool {
+    if (preg_match('/[A-Z0-9._%+\-]+@[A-Z0-9.\-]+\.[A-Z]{2,}/i', $line)) return true;
+    if (preg_match('/(?:\+?\d{1,3}[\s.\-]?)?(?:\(?\d{2,4}\)?[\s.\-]?)?\d{3}[\s.\-]\d{4}\b/', $line)) return true;
+    if (preg_match('/(?<!\d)\d{10,15}(?!\d)/', $line)) return true;
+    if (preg_match('/\b(?:phone|mobile|whatsapp|contact|call|reach|text)\b\s*(?:number|no\.?|#|:)?\s*[-+]?\d/i', $line)) return true;
+    return false;
+}
+
+/** True when a line is only contract duration or job type words, for example "12+ months contract" or "C2C". */
+function aea_is_duration_line(string $line, string $norm): bool {
+    if ($norm === '') return false;
+    $allowed = ['contract','contracts','of','with','potential','to','convert','conversion','extension','extendable','possible','long','term','c2c','corp','w2','1099','full','part','time','hire','temp','temporary','ongoing','renewable','basis','only','duration','months','month','mos','mo','years','year','yrs','yr','weeks','week','plus','and','or','on','going','start','asap','immediate'];
+    foreach (explode(' ', $norm) as $w) {
+        if ($w === '') continue;
+        if (preg_match('/^\d+$/', $w)) continue;
+        if (!in_array($w, $allowed, true)) return false;
+    }
+    return (bool)preg_match('/(?:\b\d+\s*\+?\s*(?:months?|mos?|years?|yrs?|weeks?)\b|\b(?:long\s*term|contract|corp\s*to\s*corp|c2c|w2|1099|full\s*time|part\s*time|contract\s*to\s*hire)\b)/i', $line);
+}
+
+/** True when a line is only work mode or a remote/onsite location, for example "100% Remote" or "Day 1 Onsite". */
+function aea_is_work_mode_line(string $line, string $norm): bool {
+    if ($norm === '') return false;
+    $allowed = ['remote','hybrid','onsite','site','on','work','from','home','office','wfh','in','day','fully','anywhere','telecommute','usa','us','united','states','canada','uk','india'];
+    foreach (explode(' ', $norm) as $w) {
+        if ($w === '') continue;
+        if (preg_match('/^\d+$/', $w)) continue;
+        if (!in_array($w, $allowed, true)) return false;
+    }
+    return (bool)preg_match('/\b(?:remote|hybrid|onsite|work\s*from\s*(?:home|office)|wfh|in[\s-]*office|day\s*1|telecommute)\b/i', $line);
+}
+
+/** True when a short line repeats the job title or a close role title. */
+function aea_is_title_repeat(string $line, string $norm, string $titleNorm): bool {
+    if ($titleNorm === '' || $norm === '') return false;
+    if ($norm === $titleNorm) return true;
+    $lineWords = explode(' ', $norm);
+    $titleWords = explode(' ', $titleNorm);
+    if (count($lineWords) > 12) return false;
+    if (strpos($norm, $titleNorm) === 0) return count($lineWords) <= count($titleWords) + 6;
+    $roleWords = ['developer','developers','engineer','engineers','architect','analyst','manager','consultant','lead','specialist','programmer','designer','administrator','admin','scientist','tester','qa','devops','director','coordinator','recruiter'];
+    $hasRole = false;
+    foreach ($lineWords as $w) { if (in_array($w, $roleWords, true)) { $hasRole = true; break; } }
+    if (!$hasRole) return false;
+    $shared = 0;
+    $uniqLine = array_unique($lineWords);
+    $uniqTitle = array_unique($titleWords);
+    foreach ($uniqLine as $w) { if (strlen($w) > 1 && in_array($w, $uniqTitle, true)) $shared++; }
+    $ratio = $shared / max(1, count($uniqLine));
+    return $ratio >= 0.5 && count($lineWords) <= count($titleWords) + 4;
+}
+
+/** True when a short line repeats the location value. */
+function aea_is_location_repeat(string $line, string $norm, string $locNorm): bool {
+    if ($locNorm === '' || $norm === '') return false;
+    if ($norm === $locNorm || strpos($norm, $locNorm . ' ') === 0) {
+        $rest = trim(substr($norm, strlen($locNorm)));
+        return $rest === '' || count(explode(' ', $rest)) <= 6;
+    }
+    if (strpos($norm, $locNorm) !== false && count(explode(' ', $norm)) <= count(explode(' ', $locNorm)) + 5) return true;
+    return false;
+}
+
+/** True when a line must not stay in the job description. */
+function aea_jd_line_is_noise(string $line, array $values, array $valueMap, string $titleNorm, string $locNorm): bool {
+    $norm = aea_norm_key($line);
+    if ($norm === '') return true;
+    if (isset($valueMap[$norm])) return true;
+    if (aea_is_rate_line($line)) return true;
+    if (aea_is_contact_line($line)) return true;
+    if (aea_is_duration_line($line, $norm)) return true;
+    if (aea_is_work_mode_line($line, $norm)) return true;
+    if (aea_is_title_repeat($line, $norm, $titleNorm)) return true;
+    if (aea_is_location_repeat($line, $norm, $locNorm)) return true;
+    foreach ($values as $v) {
+        $vn = aea_norm_key(aea_clean_text_value((string)$v));
+        if ($vn === '' || strlen($vn) < 3) continue;
+        if ($vn === $norm) return true;
+        if (strpos($norm, $vn) === 0 && count(explode(' ', $norm)) <= count(explode(' ', $vn)) + 2) return true;
+    }
+    return false;
+}
+
 function aea_meta_value_map(array $values): array {
     $map = [];
     foreach ($values as $v) {
-        $k = strtolower(trim((string)preg_replace('/[^a-z0-9]+/i', ' ', (string)$v)));
+        $k = aea_norm_key(aea_clean_text_value((string)$v));
         if (strlen($k) > 1) $map[$k] = true;
     }
     return $map;
@@ -323,15 +462,18 @@ function aea_line_is_meta_value(string $line, array $valueMap): bool {
     return $norm !== '' && isset($valueMap[$norm]);
 }
 
-/** Drop lines that repeat fields already shown in the email (title, location, duration, type). */
+/** Drop lines that repeat header fields or contain noise (rate, salary, contact, duration, symbols). */
 function aea_strip_jd_meta(string $text, array $values = []): string {
-    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length)|assignment\s*(?:duration|length)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
+    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|work\s*mode|mode|experience(?:\s*level)?|total\s*experience|job\s*duration|duration|contract\s*(?:duration|length|term|period)|length\s*of\s*(?:contract|assignment|engagement)|engagement\s*(?:duration|term|length|assignment)|assignment\s*(?:duration|length|end\s*date|start\s*date|end|start)|project\s*duration|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client(?:\s*name)?|company(?:\s*name)?|openings?|no\.?\s*of\s*(?:openings?|positions?)|number\s*of\s*(?:openings?|positions?)|positions?|vacanc(?:y|ies)|visa(?:\s*status)?|work\s*authorization|start\s*date|end\s*date|pay\s*rate|rate|salary|compensation|phone(?:\s*number)?|contact(?:\s*(?:number|email|person))?|email)';
+    $values = array_values($values);
     $valueMap = aea_meta_value_map($values);
+    $titleNorm = aea_norm_key(aea_clean_text_value((string)($values[0] ?? '')));
+    $locNorm = aea_norm_key(aea_clean_text_value((string)($values[1] ?? '')));
     $out = [];
     $skipNext = false;
     foreach (preg_split('/\r\n|\r|\n/', $text) as $line) {
-        $raw = str_replace(["\xC2\xA0", "\xE2\x80\x8B"], ' ', (string)$line);
-        $trim = trim($raw);
+        $raw = aea_remove_jd_symbols(str_replace(["\xC2\xA0", "\xE2\x80\x8B"], ' ', (string)$line));
+        $trim = trim((string)preg_replace('/[ \t]+/u', ' ', $raw));
         if ($skipNext) {
             if ($trim === '') continue;
             $skipNext = false;
@@ -341,67 +483,38 @@ function aea_strip_jd_meta(string $text, array $values = []): string {
         if (preg_match('/^' . $label . '\s*[:：\-–—]\s*$/iu', $trim)) { $skipNext = true; continue; }
         if (preg_match('/^' . $label . '\s*[:：\-–—]/iu', $trim)) continue;
         if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]?\s*$/iu', $trim)) continue;
-        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $trim, $m)) {
-            $trim = trim($m[1]);
-            $raw = $trim;
-        }
-        if (aea_line_is_meta_value($trim, $valueMap)) continue;
+        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $trim, $m)) $trim = trim($m[1]);
+        if ($trim === '') continue;
         if (preg_match('/^[\-–—_=*]{3,}$/u', $trim)) continue;
-        $out[] = rtrim($raw);
+        if (aea_jd_line_is_noise($trim, $values, $valueMap, $titleNorm, $locNorm)) continue;
+        $out[] = $trim;
     }
     $text = (string)preg_replace("/\n{3,}/", "\n\n", implode("\n", $out));
     return trim($text);
 }
 
-/** Remove metadata paragraphs and a lone "Job Description" label from an HTML description. */
+/** Clean an HTML description through the same line cleaner (kept for compatibility). */
 function aea_strip_jd_meta_html(string $html, array $values = []): string {
-    $label = '(?:job\s*title|position\s*title|position|role|title|job\s*location|work\s*location|location(?:\s*(?:type|details|\(s\)))?|onsite\s*location|city|worksite|duration|contract\s*(?:duration|length|term|period)|job\s*type|employment\s*type|engagement\s*type|position\s*type|contract\s*type|end\s*client|client\s*name)';
-    $valueMap = aea_meta_value_map($values);
-    $skipNext = false;
-    $clean = static function ($m) use (&$skipNext, $label, $valueMap) {
-        $txt = trim(html_entity_decode(strip_tags($m[2]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
-        $txt = trim((string)preg_replace('/[\x{00A0}\x{200B}\s]+/u', ' ', $txt));
-        if ($txt === '') return $skipNext ? '' : $m[0];
-        if ($skipNext) { $skipNext = false; return ''; }
-        if (preg_match('/^' . $label . '\s*[:：\-–—]\s*$/iu', $txt)) { $skipNext = true; return ''; }
-        if (preg_match('/^' . $label . '\s*[:：\-–—]/iu', $txt)) return '';
-        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]?\s*$/iu', $txt)) return '';
-        if (preg_match('/^(?:job\s*)?description\s*[:：\-–—]\s*(.+)$/iu', $txt, $mm)) {
-            return '<' . $m[1] . '>' . htmlspecialchars($mm[1], ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') . '</' . $m[1] . '>' . "\n";
-        }
-        if (aea_line_is_meta_value($txt, $valueMap)) return '';
-        if (preg_match('/^[\-–—_=*]{3,}$/u', $txt)) return '';
-        return $m[0];
-    };
-    $out = preg_replace_callback('~<(p|h[1-6]|li)\b[^>]*>(.*?)</\1>\s*~is', $clean, $html);
-    // Divs that hold only inline content (no nested blocks).
-    $out = preg_replace_callback('~<div\b[^>]*>((?:(?!<(?:p|div|h[1-6]|li|ul|ol|table)\b).)*?)</div>\s*~is', static function ($m) use ($clean) {
-        $res = $clean(['1' => 'p', '2' => $m[1]]);
-        return $res === '' ? '' : $m[0];
-    }, (string)$out);
-    return trim((string)$out);
+    $text = aea_strip_jd_meta(aea_html_to_text($html), $values);
+    if ($text === '') return '';
+    $out = '';
+    foreach (explode("\n", $text) as $line) {
+        $line = trim($line);
+        if ($line === '') continue;
+        $out .= '<p>' . aea_h($line) . '</p>';
+    }
+    return $out;
 }
 
 /** Format a job description as clean, readable HTML for the email body. */
 function aea_job_description_html(string $raw, array $values = []): string {
     $raw = aea_clean_html($raw);
     if ($raw === '') return '';
-    $wrapStart = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1.6;color:#222222;">';
-    // Rich text description with block tags: keep the markup, add a clean wrapper.
-    if (preg_match('~<(?:p|div|ul|ol|li|h[1-6]|table)\b~i', $raw)) {
-        $body = trim(aea_strip_jd_meta_html($raw, $values));
-        return $body === '' ? '' : $wrapStart . $body . '</div>';
-    }
-    // Inline-only HTML (for example <br> separated text): convert to plain lines first.
-    $text = $raw;
-    if (preg_match('~<(?:br|strong|b|em|span|a)\b~i', $text)) {
-        $text = preg_replace('~<br\s*/?>~i', "\n", $text);
-        $text = strip_tags((string)$text);
-    }
-    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-    $text = str_replace(["\xC2\xA0", "\xE2\x80\x8B", "\r\n", "\r"], [' ', '', "\n", "\n"], $text);
+    $text = aea_html_to_text($raw);
+    $text = str_replace(["\xC2\xA0", "\xE2\x80\x8B"], ' ', $text);
     $text = aea_strip_jd_meta($text, $values);
     if ($text === '') return '';
+    $wrapStart = '<div style="font-family:Arial,Helvetica,sans-serif;font-size:10pt;line-height:1.5;color:#000000;">';
     $html = '';
     $inList = false;
     $closeList = static function () use (&$html, &$inList) {
@@ -411,25 +524,52 @@ function aea_job_description_html(string $raw, array $values = []): string {
         $line = trim((string)preg_replace('/[ \t]+/u', ' ', $line));
         if ($line === '') { $closeList(); continue; }
         if (preg_match('/^(?:[-*\x{2022}\x{25CF}\x{25AA}\x{25E6}\x{2013}\x{2014}])\s+(.+)$/u', $line, $m)) {
-            if (!$inList) { $html .= '<ul style="margin:0 0 10px 0;padding-left:20px;">'; $inList = true; }
-            $html .= '<li style="margin:0 0 4px 0;">' . aea_h($m[1]) . '</li>';
+            if (!$inList) { $html .= '<ul style="margin:0 0 6px 0;padding-left:20px;">'; $inList = true; }
+            $html .= '<li style="margin:0 0 2px 0;">' . aea_h($m[1]) . '</li>';
             continue;
         }
         $closeList();
         if (preg_match('/^([A-Za-z][A-Za-z &\/()\-]{2,48}):$/', $line, $m)) {
-            $html .= '<p style="margin:12px 0 6px 0;"><strong>' . aea_h($m[1]) . '</strong></p>';
+            $html .= '<p style="margin:8px 0 4px 0;"><strong>' . aea_h($m[1]) . ':</strong></p>';
             continue;
         }
         // Each description line is its own paragraph, so no lines run together.
-        $html .= '<p style="margin:0 0 8px 0;">' . aea_h($line) . '</p>';
+        $html .= '<p style="margin:0 0 6px 0;">' . aea_h($line) . '</p>';
     }
     $closeList();
     return $html === '' ? '' : $wrapStart . $html . '</div>';
 }
 
+/** Keep one font and one size in the whole email (Arial 10) and remove extra spacing. */
+function aea_normalize_email_html(string $html): string {
+    $html = aea_clean_html($html);
+    // Remove font family, size, line height and colour from inline styles.
+    $html = (string)preg_replace_callback('~style\s*=\s*"([^"]*)"~i', static function ($m) {
+        $css = (string)preg_replace('/(?<![a-z-])(?:font-size|font-family|line-height|font|color)\s*:[^;]*;?/i', '', $m[1]);
+        $css = trim((string)preg_replace('/\s+/', ' ', $css), " ;");
+        return $css === '' ? '' : 'style="' . $css . '"';
+    }, $html);
+    // Headings keep bold, but use the same font size as the text.
+    $html = (string)preg_replace('~<h([1-6])\b[^>]*>(.*?)</h\1>~is', '<p style="margin:0 0 6px 0;"><strong>$2</strong></p>', $html);
+    $html = (string)preg_replace('~</?(?:font|small|big)\b[^>]*>~i', '', $html);
+    $html = str_replace(["&nbsp;", "\xC2\xA0"], ' ', $html);
+    // Collapse repeated spaces in text only, not inside tags.
+    $parts = preg_split('/(<[^>]*>)/', $html, -1, PREG_SPLIT_DELIM_CAPTURE);
+    if (is_array($parts)) {
+        foreach ($parts as $i => $p) {
+            if ($i % 2 === 0) $parts[$i] = (string)preg_replace('/[ \t]{2,}/u', ' ', $p);
+        }
+        $html = implode('', $parts);
+    }
+    $html = (string)preg_replace('~<p\b[^>]*>\s*(?:<br\s*/?>\s*)*</p>~i', '', $html);
+    $html = (string)preg_replace('~(?:\s*<br\s*/?>\s*){2,}~i', '<br />', $html);
+    return trim($html);
+}
+
 function aea_html_to_text(string $html): string {
     $html = preg_replace('~<br\s*/?>~i', "\n", $html);
     $html = preg_replace('~</(?:p|div|li|tr|h[1-6])\s*>~i', "\n", (string)$html);
+    $html = preg_replace('~</t[dh]\s*>~i', ' ', (string)$html);
     $html = preg_replace('~<li\b[^>]*>~i', '- ', (string)$html);
     $text = strip_tags((string)$html);
     $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
@@ -479,25 +619,31 @@ function aea_placeholders(array $ctx, bool $html): array {
     $name = trim(preg_replace('/\s+/', ' ', trim(($ctx['cfname'] ?? '') . ' ' . ($ctx['cmname'] ?? '') . ' ' . ($ctx['clname'] ?? ''))));
     $jobType = aea_jobtype_label($ctx['jobtype'] ?? 0);
     if ($jobType === '') $jobType = (string)($ctx['emp_type'] ?? '');
-    $endClient = trim((string)($ctx['rend_client'] ?? ''));
+    // Header values must not contain email addresses, phone numbers or symbol characters.
+    $title = aea_clean_text_value($ctx['job_title'] ?? '');
+    $location = aea_clean_text_value($ctx['rlocation'] ?? '');
+    $duration = aea_clean_text_value($ctx['rduration'] ?? '');
+    $endClient = aea_clean_text_value($ctx['rend_client'] ?? '');
+    $company = aea_clean_text_value($ctx['companyname'] ?? '');
     if ($endClient === '') {
         $endLine = '';
     } else {
         $endLine = $html ? '<p><strong>End Client:</strong> ' . $e($endClient) . '</p>' : 'End Client: ' . $endClient;
     }
-    $jdHtml = aea_job_description_html((string)($ctx['rdesc'] ?? ''), [(string)($ctx['job_title'] ?? ''), (string)($ctx['rlocation'] ?? ''), (string)($ctx['rduration'] ?? ''), $jobType, $endClient]);
+    $jdValues = [$title, $location, $duration, $jobType, $endClient, $company];
+    $jdHtml = aea_job_description_html((string)($ctx['rdesc'] ?? ''), $jdValues);
     $jdValue = $html ? $jdHtml : aea_html_to_text($jdHtml);
     return [
         '{{req_id}}'           => $e((string)($ctx['reqid'] ?? '')),
-        '{{job_title}}'        => $e((string)($ctx['job_title'] ?? '')),
-        '{{location}}'         => $e((string)($ctx['rlocation'] ?? '')),
-        '{{duration}}'         => $e((string)($ctx['rduration'] ?? '')),
+        '{{job_title}}'        => $e($title),
+        '{{location}}'         => $e($location),
+        '{{duration}}'         => $e($duration),
         '{{job_type}}'         => $e($jobType),
         '{{emp_type}}'         => $e((string)($ctx['emp_type'] ?? '')),
         '{{job_description}}'  => $jdValue,
         '{{end_client}}'       => $e($endClient),
         '{{end_client_line}}'  => $endLine,
-        '{{client}}'           => $e((string)($ctx['companyname'] ?? '')),
+        '{{client}}'           => $e($company),
         '{{skill}}'            => $e((string)($ctx['skillname'] ?? '')),
         '{{consultant_name}}'  => $e($name),
         '{{consultant_email}}' => $e((string)($ctx['cm_email'] ?? '')),
@@ -515,10 +661,12 @@ function aea_render_template(array $tpl, array $ctx): array {
     $body = strtr((string)$tpl['body'], aea_placeholders($ctx, true));
     // The editor may wrap the placeholder in a paragraph. Remove that wrapper so
     // the description block is valid HTML inside email clients.
-    $body = (string)preg_replace('~<p\b[^>]*>(?:\s|&nbsp;)*(<div style="font-family:Arial,Helvetica,sans-serif;font-size:14px;line-height:1\.6;color:#222222;">.*?</div>)(?:\s|&nbsp;)*</p>~is', '$1', $body);
+    $body = (string)preg_replace('~<p\b[^>]*>(?:\s|&nbsp;)*(<div\b[^>]*>.*?</div>)(?:\s|&nbsp;)*</p>~is', '$1', $body);
     // Remove a lone "Job Description:" heading above the description.
     $body = (string)preg_replace('~<p\b[^>]*>\s*(?:<strong>|<b>)?\s*Job\s*Description\s*:?\s*(?:</strong>|</b>)?\s*</p>\s*~i', '', $body);
-    return [$subject, aea_clean_html($body)];
+    $body = aea_normalize_email_html($body);
+    $body = $body === '' ? '' : '<div style="font-family:Arial,Helvetica,sans-serif;font-size:10pt;line-height:1.5;color:#000000;">' . $body . '</div>';
+    return [$subject, $body];
 }
 
 /* ------------------------------------------------------------------ OAuth */
@@ -708,15 +856,27 @@ function aea_token_access(array $token): string {
 function aea_draft(int $id): ?array {
     $q = aea_db()->prepare("SELECT d.*, r.job_title, r.rlocation, r.rduration, r.rend_client, r.jobtype, r.emp_type,
             c.cfname, c.cmname, c.clname, c.cm_email, c.resume AS consultant_resume,
-            sm.name AS sm_name, sm.email AS sm_email, creator.name AS creator_name
+            sm.name AS sm_name, sm.email AS sm_email, creator.name AS creator_name,
+            cl.companyname, cl.remail AS client_email
         FROM aea_drafts d
         LEFT JOIN req r ON r.reqid = d.reqid
         LEFT JOIN consultants c ON c.cid = d.consultant_id
         LEFT JOIN users sm ON sm.uid = d.sm_uid
         LEFT JOIN users creator ON creator.uid = d.created_by
+        LEFT JOIN clients cl ON cl.cid = r.cid
         WHERE d.id = ? LIMIT 1");
     $q->execute([$id]);
     return $q->fetch() ?: null;
+}
+
+/** Draft ids the current user may open, oldest first (used for Previous / Next). */
+function aea_visible_draft_ids(array $user, bool $canSeeAll): array {
+    if ($canSeeAll) {
+        return array_map('intval', aea_db()->query('SELECT id FROM aea_drafts ORDER BY id ASC')->fetchAll(PDO::FETCH_COLUMN));
+    }
+    $q = aea_db()->prepare('SELECT id FROM aea_drafts WHERE created_by = ? OR sm_uid = ? ORDER BY id ASC');
+    $q->execute([(int)$user['uid'], (int)$user['uid']]);
+    return array_map('intval', $q->fetchAll(PDO::FETCH_COLUMN));
 }
 
 function aea_can_edit(array $user, array $draft): bool {
@@ -798,12 +958,13 @@ function aea_create_draft_for_app(int $appId, ?int $smUid = null): int {
     }
 
     $createdBy = !empty($_SESSION['id']) ? (int)$_SESSION['id'] : $smUid;
+    $sendMethod = (($settings['default_send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
     $now = aea_now();
-    $db->prepare("INSERT INTO aea_drafts (app_id, reqid, consultant_id, sm_uid, created_by, from_email, to_email, cc_emails, bcc_emails, subject, body, template_id, status, created_at, updated_at)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)")
+    $db->prepare("INSERT INTO aea_drafts (app_id, reqid, consultant_id, sm_uid, created_by, from_email, to_email, cc_emails, bcc_emails, subject, body, template_id, send_method, status, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, 'draft', ?, ?)")
        ->execute([
            $appId, (int)$ctx['reqid'], (int)$ctx['consultant_id'], $smUid, $createdBy,
-           $from, $to, $cc, $bcc, $subject, $body, $tpl ? (int)$tpl['id'] : 0, $now, $now,
+           $from, $to, $cc, $bcc, $subject, $body, $tpl ? (int)$tpl['id'] : 0, $sendMethod, $now, $now,
        ]);
     return (int)$db->lastInsertId();
 }
@@ -954,13 +1115,115 @@ function aea_build_raw(array $draft, array $attachments, string $fromName = ''):
     return implode($eol, $headers) . $eol . $eol . $body;
 }
 
-/** Send one draft through the Gmail API. Returns ['id' => ..., 'sent_at' => ...]. */
+function aea_smtp_sender(): array {
+    $s = aea_settings();
+    $from = trim((string)($s['smtp_from_email'] ?? ''));
+    if ($from === '') $from = trim((string)($s['smtp_username'] ?? ''));
+    return [$from, trim((string)($s['smtp_from_name'] ?? ''))];
+}
+
+function aea_smtp_configured(): bool {
+    $s = aea_settings();
+    [$from] = aea_smtp_sender();
+    return trim((string)($s['smtp_host'] ?? '')) !== ''
+        && filter_var($from, FILTER_VALIDATE_EMAIL)
+        && trim((string)($s['smtp_password_enc'] ?? '')) !== '';
+}
+
+/** Send one draft through SMTP using the SMTP settings. Returns ['id' => ..., 'sent_at' => ...]. */
+function aea_send_draft_smtp(int $draftId): array {
+    $db = aea_db();
+    $draft = aea_draft($draftId);
+    if (!$draft) throw new RuntimeException('Draft not found.');
+    if (($draft['status'] ?? '') === 'sent') throw new RuntimeException('This email was already sent.');
+    $s = aea_settings();
+    $host = trim((string)($s['smtp_host'] ?? ''));
+    $port = (int)($s['smtp_port'] ?? 587);
+    $secure = (string)($s['smtp_secure'] ?? 'tls');
+    $username = trim((string)($s['smtp_username'] ?? ''));
+    [$fromEmail, $fromName] = aea_smtp_sender();
+    if ($host === '' || !filter_var($fromEmail, FILTER_VALIDATE_EMAIL)) {
+        throw new RuntimeException('SMTP is not configured. Save the SMTP server and From email in Settings first.');
+    }
+    $password = aea_decrypt($s['smtp_password_enc'] ?? null);
+    if ($password === '') {
+        throw new RuntimeException('SMTP password is missing. Save the SMTP password in Settings first.');
+    }
+    $to = aea_parse_emails((string)($draft['to_email'] ?? ''), 'To');
+    if ($to === '') throw new RuntimeException('Add a To email address before sending.');
+    $cc = aea_parse_emails((string)($draft['cc_emails'] ?? ''), 'CC');
+    $bcc = aea_parse_emails((string)($draft['bcc_emails'] ?? ''), 'BCC');
+    $subject = trim((string)($draft['subject'] ?? ''));
+    if ($subject === '') throw new RuntimeException('Subject is required before sending.');
+    $html = aea_clean_html((string)($draft['body'] ?? ''));
+    $plain = aea_html_to_text($html);
+    if ($plain === '') throw new RuntimeException('Email body is empty.');
+
+    require_once __DIR__ . '/vendor/autoload.php';
+    $mail = new \PHPMailer\PHPMailer\PHPMailer(true);
+    try {
+        $mail->isSMTP();
+        $mail->Host = $host;
+        $mail->Port = max(1, min(65535, $port));
+        $mail->SMTPAuth = $username !== '';
+        if ($username !== '') {
+            $mail->Username = $username;
+            $mail->Password = $password;
+        }
+        if ($secure === 'ssl') {
+            $mail->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_SMTPS;
+            $mail->SMTPAutoTLS = false;
+        } elseif ($secure === 'tls') {
+            $mail->SMTPSecure = \PHPMailer\PHPMailer\PHPMailer::ENCRYPTION_STARTTLS;
+            $mail->SMTPAutoTLS = true;
+        } else {
+            $mail->SMTPSecure = '';
+            $mail->SMTPAutoTLS = false;
+        }
+        $mail->Timeout = 25;
+        $mail->CharSet = 'UTF-8';
+        $displayName = $fromName !== '' ? $fromName : (string)($draft['sm_name'] ?? '');
+        $mail->setFrom($fromEmail, $displayName);
+        foreach (explode(',', $to) as $a) { $a = trim($a); if ($a !== '') $mail->addAddress($a); }
+        foreach (explode(',', $cc) as $a) { $a = trim($a); if ($a !== '') $mail->addCC($a); }
+        foreach (explode(',', $bcc) as $a) { $a = trim($a); if ($a !== '') $mail->addBCC($a); }
+        $mail->isHTML(true);
+        $mail->Subject = $subject;
+        $mail->Body = $html;
+        $mail->AltBody = $plain;
+        foreach (aea_attachments($draftId) as $a) {
+            $rel = ltrim(str_replace('\\', '/', (string)$a['stored_path']), '/');
+            if (strpos($rel, '..') !== false) throw new RuntimeException('Invalid attachment path.');
+            $abs = __DIR__ . '/' . $rel;
+            if (!is_file($abs)) throw new RuntimeException('Attachment file is missing: ' . $a['file_name']);
+            $safeName = preg_replace('/[^A-Za-z0-9 ._()-]/', '_', (string)$a['file_name']);
+            if ($safeName === '' || $safeName === null) $safeName = 'attachment.bin';
+            $mail->addAttachment($abs, $safeName);
+        }
+        $mail->send();
+    } catch (Throwable $e) {
+        $msg = substr($e->getMessage(), 0, 800);
+        $db->prepare('UPDATE aea_drafts SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status <> ?')
+           ->execute(['failed', $msg, aea_now(), $draftId, 'sent']);
+        throw new RuntimeException('SMTP send failed: ' . $msg);
+    }
+    $now = aea_now();
+    $msgId = substr((string)$mail->getLastMessageID(), 0, 100);
+    $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
+       ->execute([$now, $msgId, $now, $draftId]);
+    return ['id' => $msgId, 'sent_at' => $now];
+}
+
+/** Send one draft through the selected method (Gmail API or SMTP). */
 function aea_send_draft(int $draftId): array {
     $db = aea_db();
     $draft = aea_draft($draftId);
     if (!$draft) throw new RuntimeException('Draft not found.');
     if (($draft['status'] ?? '') === 'sent') {
         throw new RuntimeException('This email was already sent.');
+    }
+    if (($draft['send_method'] ?? 'gmail') === 'smtp') {
+        return aea_send_draft_smtp($draftId);
     }
     $fromEmail = trim((string)$draft['from_email']);
     $token = aea_token_row_by_email($fromEmail);

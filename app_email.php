@@ -14,6 +14,53 @@ $db = aea_db();
 $isAdmin = (int)$user['level'] === 1;
 $canSeeAll = in_array((int)$user['level'], [1, 2], true); // Admin and managers see all drafts.
 $page = (string)($_GET['page'] ?? 'drafts');
+
+/* ------------------------------------------- Requirement preview (AJAX JSON) */
+if ($page === 'req_preview') {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        $draft = aea_draft((int)($_GET['id'] ?? 0));
+        if (!$draft) throw new RuntimeException('Draft not found.');
+        if (!aea_can_edit($user, $draft)) throw new RuntimeException('You cannot open this draft.');
+        $ctx = aea_draft_context((int)$draft['app_id']);
+        $jobType = aea_jobtype_label($draft['jobtype'] ?? 0);
+        if ($jobType === '') $jobType = (string)($draft['emp_type'] ?? '');
+        $cname = trim(($draft['cfname'] ?? '') . ' ' . ($draft['cmname'] ?? '') . ' ' . ($draft['clname'] ?? ''));
+        $rows = [
+            'SM' => (string)($draft['sm_name'] ?? ''),
+            'Candidate' => $cname,
+            'Requirement ID' => (string)($draft['reqid'] ?? ''),
+            'Job Title' => (string)($draft['job_title'] ?? ''),
+            'Location' => (string)($draft['rlocation'] ?? ''),
+            'Duration' => (string)($draft['rduration'] ?? ''),
+            'Job Type' => $jobType,
+            'End Client' => (string)($draft['rend_client'] ?? ''),
+            'Client Email' => trim((string)($draft['client_email'] ?? '') . (!empty($draft['companyname']) ? ' (' . $draft['companyname'] . ')' : '')),
+        ];
+        $html = '<div class="scroll"><table class="aea-meta">';
+        foreach ($rows as $k => $v) {
+            if (trim($v) === '') continue;
+            $html .= '<tr><th>' . aea_h($k) . '</th><td>' . aea_h($v) . '</td></tr>';
+        }
+        $html .= '</table></div>';
+        $jdValues = [
+            aea_clean_text_value($draft['job_title'] ?? ''),
+            aea_clean_text_value($draft['rlocation'] ?? ''),
+            aea_clean_text_value($draft['rduration'] ?? ''),
+            $jobType,
+            aea_clean_text_value($draft['rend_client'] ?? ''),
+            aea_clean_text_value($draft['companyname'] ?? ''),
+        ];
+        $jd = aea_job_description_html((string)($ctx['rdesc'] ?? ''), $jdValues);
+        $html .= '<h4 style="margin:16px 0 8px;">Job Description</h4>';
+        $html .= $jd !== '' ? $jd : '<p class="muted">No job description for this requirement.</p>';
+        echo json_encode(['ok' => true, 'title' => (string)($draft['job_title'] ?? 'Requirement'), 'html' => $html]);
+    } catch (Throwable $e) {
+        echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
+    }
+    exit;
+}
+
 $allowedPages = ['drafts', 'edit', 'review', 'templates', 'ccgroups', 'settings'];
 if (!in_array($page, $allowedPages, true)) $page = 'drafts';
 
@@ -37,6 +84,46 @@ $op = '';
 $postError = '';
 
 /* ------------------------------------------------------------ POST handling */
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['op'] ?? '') === 'ajax_upload_resume') {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        aea_verify_csrf();
+        $id = (int)($_POST['draft_id'] ?? 0);
+        $draft = aea_draft($id);
+        if (!$draft) throw new RuntimeException('Draft not found.');
+        if (!aea_can_edit($user, $draft)) throw new RuntimeException('You cannot edit this draft.');
+        if ($draft['status'] === 'sent') throw new RuntimeException('This email was already sent and cannot be changed.');
+        $f = $_FILES['resume_file'] ?? null;
+        if (!is_array($f) || (int)($f['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_NO_FILE) {
+            throw new RuntimeException('Choose a resume file first.');
+        }
+        aea_handle_upload($id);
+        $names = array_map(static function ($a) { return (string)$a['file_name']; }, aea_attachments($id));
+        echo json_encode(['ok' => true, 'names' => $names]);
+    } catch (Throwable $e) {
+        echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
+    }
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['op'] ?? '') === 'ajax_delete_draft') {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        aea_verify_csrf();
+        $id = (int)($_POST['draft_id'] ?? 0);
+        $draft = aea_draft($id);
+        if (!$draft) throw new RuntimeException('Draft not found.');
+        if (!aea_can_edit($user, $draft)) throw new RuntimeException('You cannot delete this draft.');
+        if ($draft['status'] === 'sent') throw new RuntimeException('Sent emails cannot be deleted.');
+        foreach (aea_attachments($id) as $a) aea_delete_attachment($id, (int)$a['id']);
+        $db->prepare('DELETE FROM aea_drafts WHERE id = ?')->execute([$id]);
+        echo json_encode(['ok' => true, 'id' => $id]);
+    } catch (Throwable $e) {
+        echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
+    }
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $op = (string)($_POST['op'] ?? '');
     try {
@@ -51,23 +138,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
             $from = trim((string)($_POST['from_email'] ?? ''));
             if ($from !== '' && !filter_var($from, FILTER_VALIDATE_EMAIL)) throw new RuntimeException('Invalid From email address.');
+            $sendMethod = (string)($_POST['send_method'] ?? 'gmail');
+            if (!in_array($sendMethod, ['gmail', 'smtp'], true)) $sendMethod = 'gmail';
             $to = aea_parse_emails((string)($_POST['to_email'] ?? ''), 'To');
             if (strpos($to, ',') !== false) throw new RuntimeException('Only one To address is allowed.');
             $cc = aea_parse_emails((string)($_POST['cc_emails'] ?? ''), 'CC');
             $bcc = aea_parse_emails((string)($_POST['bcc_emails'] ?? ''), 'BCC');
             $subject = trim((string)($_POST['subject'] ?? ''));
             if (strlen($subject) > 255) throw new RuntimeException('Subject must be 255 characters or fewer.');
-            $body = aea_clean_html((string)($_POST['body'] ?? ''));
+            $body = aea_normalize_email_html((string)($_POST['body'] ?? ''));
             $templateId = (int)($_POST['template_id'] ?? 0);
 
             if ($op === 'review' || $op === 'send') {
-                if ($from === '') throw new RuntimeException('Select a From Gmail address before continuing.');
+                if ($sendMethod === 'smtp') {
+                    if (!aea_smtp_configured()) throw new RuntimeException('SMTP is not configured. Save the SMTP server, From email and password in Settings, or choose Gmail API.');
+                } elseif ($from === '') {
+                    throw new RuntimeException('Select a From Gmail address before continuing.');
+                }
                 if ($to === '') throw new RuntimeException('Add a To email address before continuing.');
                 if ($subject === '') throw new RuntimeException('Subject is required.');
             }
 
-            $db->prepare('UPDATE aea_drafts SET from_email = ?, to_email = ?, cc_emails = ?, bcc_emails = ?, subject = ?, body = ?, template_id = ?, updated_at = ? WHERE id = ?')
-               ->execute([$from, $to, $cc, $bcc, $subject, $body, $templateId, aea_now(), $id]);
+            $db->prepare('UPDATE aea_drafts SET from_email = ?, to_email = ?, cc_emails = ?, bcc_emails = ?, subject = ?, body = ?, template_id = ?, send_method = ?, updated_at = ? WHERE id = ?')
+               ->execute([$from, $to, $cc, $bcc, $subject, $body, $templateId, $sendMethod, aea_now(), $id]);
 
             foreach ((array)($_POST['remove_att'] ?? []) as $attId) {
                 aea_delete_attachment($id, (int)$attId);
@@ -170,7 +263,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $tid = (int)($_POST['template_id'] ?? 0);
             $name = trim((string)($_POST['name'] ?? ''));
             $subject = trim((string)($_POST['subject'] ?? ''));
-            $body = aea_clean_html((string)($_POST['body'] ?? ''));
+            $body = aea_normalize_email_html((string)($_POST['body'] ?? ''));
             if ($name === '' || $subject === '' || trim(strip_tags($body)) === '') {
                 throw new RuntimeException('Template name, subject and body are required.');
             }
@@ -282,10 +375,35 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $secret = trim((string)($_POST['google_client_secret'] ?? ''));
             $secretEnc = $secret !== '' ? aea_encrypt($secret) : null;
             $clearSecret = !empty($_POST['clear_google_secret']) ? 1 : 0;
+
+            $smtpHost = trim((string)($_POST['smtp_host'] ?? ''));
+            if ($smtpHost !== '' && !preg_match('/^[A-Za-z0-9.-]{3,150}$/', $smtpHost)) {
+                throw new RuntimeException('Invalid SMTP server name.');
+            }
+            $smtpPort = max(1, min(65535, (int)($_POST['smtp_port'] ?? 587)));
+            $smtpSecure = (string)($_POST['smtp_secure'] ?? 'tls');
+            if (!in_array($smtpSecure, ['tls', 'ssl', 'none'], true)) $smtpSecure = 'tls';
+            $smtpUsername = trim((string)($_POST['smtp_username'] ?? ''));
+            if (strlen($smtpUsername) > 254) throw new RuntimeException('SMTP username is too long.');
+            $smtpFromEmail = trim((string)($_POST['smtp_from_email'] ?? ''));
+            if ($smtpFromEmail !== '' && !filter_var($smtpFromEmail, FILTER_VALIDATE_EMAIL)) {
+                throw new RuntimeException('Invalid SMTP From email address.');
+            }
+            $smtpFromName = trim((string)($_POST['smtp_from_name'] ?? ''));
+            if (strlen($smtpFromName) > 150) throw new RuntimeException('SMTP From name must be 150 characters or fewer.');
+            $smtpPass = trim((string)($_POST['smtp_password'] ?? ''));
+            $smtpPassEnc = $smtpPass !== '' ? aea_encrypt($smtpPass) : null;
+            $clearSmtpPass = !empty($_POST['clear_smtp_password']) ? 1 : 0;
+            $defaultSendMethod = (($_POST['default_send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
+
             $db->prepare('UPDATE aea_settings SET default_cc_group_id = ?, default_template_id = ?, google_client_id = ?,
                     google_client_secret_enc = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, google_client_secret_enc) END,
+                    smtp_host = ?, smtp_port = ?, smtp_secure = ?, smtp_username = ?, smtp_from_email = ?, smtp_from_name = ?, default_send_method = ?,
+                    smtp_password_enc = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(?, smtp_password_enc) END,
                     updated_by = ?, updated_at = ? WHERE id = 1')
-               ->execute([$ccGroupId, $tid, $clientId, $clearSecret, $secretEnc, (int)$user['uid'], aea_now()]);
+               ->execute([$ccGroupId, $tid, $clientId, $clearSecret, $secretEnc,
+                   $smtpHost, $smtpPort, $smtpSecure, $smtpUsername, $smtpFromEmail, $smtpFromName, $defaultSendMethod,
+                   $clearSmtpPass, $smtpPassEnc, (int)$user['uid'], aea_now()]);
             aea_redirect('settings', 'Settings saved.');
         }
 
@@ -338,26 +456,62 @@ if ($page === 'edit' || $page === 'review') {
     }
 }
 
+$draftAtts = [];
+$todayDate = date('Y-m-d');
+$draftDate = (string)($_GET['date'] ?? $todayDate);
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $draftDate) || !strtotime($draftDate)) $draftDate = $todayDate;
+$perPageOpts = [25, 50, 100];
+$perPage = (int)($_GET['per_page'] ?? 25);
+if (!in_array($perPage, $perPageOpts, true)) $perPage = 25;
+$listPage = max(1, (int)($_GET['p'] ?? 1));
+$draftTotal = 0;
+$draftPages = 1;
+$draftShownFrom = 0;
+$draftShownTo = 0;
 if ($page === 'drafts') {
-    if ($canSeeAll) {
-        $drafts = $db->query("SELECT d.*, r.job_title, r.rlocation, c.cfname, c.clname, c.cmname, sm.name AS sm_name, creator.name AS creator_name
-            FROM aea_drafts d
-            LEFT JOIN req r ON r.reqid = d.reqid
-            LEFT JOIN consultants c ON c.cid = d.consultant_id
-            LEFT JOIN users sm ON sm.uid = d.sm_uid
-            LEFT JOIN users creator ON creator.uid = d.created_by
-            ORDER BY d.id DESC LIMIT 500")->fetchAll();
-    } else {
-        $q = $db->prepare("SELECT d.*, r.job_title, r.rlocation, c.cfname, c.clname, c.cmname, sm.name AS sm_name, creator.name AS creator_name
-            FROM aea_drafts d
-            LEFT JOIN req r ON r.reqid = d.reqid
-            LEFT JOIN consultants c ON c.cid = d.consultant_id
-            LEFT JOIN users sm ON sm.uid = d.sm_uid
-            LEFT JOIN users creator ON creator.uid = d.created_by
-            WHERE d.created_by = ? OR d.sm_uid = ?
-            ORDER BY d.id DESC LIMIT 300");
-        $q->execute([(int)$user['uid'], (int)$user['uid']]);
-        $drafts = $q->fetchAll();
+    // Local day boundaries (America/Chicago) converted to UTC for created_at.
+    $tz = new DateTimeZone(date_default_timezone_get());
+    $utc = new DateTimeZone('UTC');
+    $dayStart = new DateTime($draftDate . ' 00:00:00', $tz);
+    $dayEnd = new DateTime($draftDate . ' 00:00:00', $tz);
+    $dayEnd->modify('+1 day');
+    $startUtc = $dayStart->setTimezone($utc)->format('Y-m-d H:i:s');
+    $endUtc = $dayEnd->setTimezone($utc)->format('Y-m-d H:i:s');
+
+    $where = ['d.created_at >= ?', 'd.created_at < ?'];
+    $params = [$startUtc, $endUtc];
+    if (!$canSeeAll) {
+        $where[] = '(d.created_by = ? OR d.sm_uid = ?)';
+        $params[] = (int)$user['uid'];
+        $params[] = (int)$user['uid'];
+    }
+    $whereSql = implode(' AND ', $where);
+    $countQ = $db->prepare('SELECT COUNT(*) FROM aea_drafts d WHERE ' . $whereSql);
+    $countQ->execute($params);
+    $draftTotal = (int)$countQ->fetchColumn();
+    $draftPages = max(1, (int)ceil($draftTotal / $perPage));
+    if ($listPage > $draftPages) $listPage = $draftPages;
+    $offset = ($listPage - 1) * $perPage;
+    $q = $db->prepare("SELECT d.*, r.job_title, r.rlocation, r.rduration, c.cfname, c.clname, c.cmname,
+            sm.name AS sm_name, creator.name AS creator_name, cl.remail AS client_email, cl.companyname
+        FROM aea_drafts d
+        LEFT JOIN req r ON r.reqid = d.reqid
+        LEFT JOIN consultants c ON c.cid = d.consultant_id
+        LEFT JOIN users sm ON sm.uid = d.sm_uid
+        LEFT JOIN users creator ON creator.uid = d.created_by
+        LEFT JOIN clients cl ON cl.cid = r.cid
+        WHERE $whereSql
+        ORDER BY d.id DESC
+        LIMIT $perPage OFFSET $offset");
+    $q->execute($params);
+    $drafts = $q->fetchAll();
+    if ($drafts) {
+        $draftShownFrom = $offset + 1;
+        $draftShownTo = $offset + count($drafts);
+        $ids = implode(',', array_map('intval', array_column($drafts, 'id')));
+        foreach ($db->query("SELECT * FROM aea_attachments WHERE draft_id IN ($ids) ORDER BY draft_id, id")->fetchAll() as $a) {
+            $draftAtts[(int)$a['draft_id']][] = $a;
+        }
     }
 }
 
@@ -423,6 +577,16 @@ require __DIR__ . '/includes/menu.php';
 .aea-wrap .aea-actions .btn { margin-right: 6px; margin-bottom: 6px; }
 .aea-wrap .aea-steps { margin: 8px 0 0 18px; padding: 0; }
 .aea-wrap .aea-steps li { margin-bottom: 4px; }
+.aea-wrap .aea-req-link { color: #1f4e8c; font-weight: 600; text-decoration: underline; cursor: pointer; }
+.aea-wrap .aea-resume-status { font-size: 12px; line-height: 1.4; max-width: 190px; word-break: break-word; }
+.aea-wrap .aea-modal { display: none; position: fixed; inset: 0; z-index: 9999; background: rgba(15,23,42,.55); padding: 24px; overflow-y: auto; }
+.aea-wrap .aea-modal.open { display: flex; align-items: flex-start; justify-content: center; }
+.aea-wrap .aea-modal-box { background: #fff; border-radius: 8px; width: 100%; max-width: 820px; margin: 24px 0; box-shadow: 0 10px 40px rgba(0,0,0,.25); }
+.aea-wrap .aea-modal-head { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 12px 16px; border-bottom: 1px solid #e3e8ed; }
+.aea-wrap .aea-modal-body { padding: 16px; max-height: 70vh; overflow-y: auto; overflow-wrap: break-word; }
+.aea-wrap .aea-modal-close { background: none; border: 0; font-size: 24px; line-height: 1; cursor: pointer; color: #667085; }
+.aea-wrap .aea-upload-btn { margin: 0 0 4px; cursor: pointer; }
+.aea-wrap .btn.disabled { opacity: .5; pointer-events: none; }
 </style>
 
 <div class="col-sm-9 col-sm-offset-3 col-lg-10 col-lg-offset-2 main">
@@ -435,7 +599,7 @@ require __DIR__ . '/includes/menu.php';
         </div>
 
         <h2>Application Emails</h2>
-        <p class="muted">Each new application creates a draft email: To = consultant marketing email, CC = default CC group, BCC = SM who added the application. Sending uses the Gmail API with OAuth tokens.</p>
+        <p class="muted">Each new application creates a draft email: To = consultant marketing email, CC = default CC group, BCC = SM who added the application. You can send with the Gmail API or with SMTP.</p>
 
         <div class="aea-nav">
             <a class="btn btn-default <?= $page === 'drafts' ? 'active' : '' ?>" href="admin.php?action=appemail&amp;page=drafts">Drafts</a>
@@ -447,13 +611,34 @@ require __DIR__ . '/includes/menu.php';
         <?php if ($notice !== ''): ?><div class="alert alert-success"><?= aea_h($notice) ?></div><?php endif; ?>
         <?php if ($error !== ''): ?><div class="alert alert-danger"><?= aea_h($error) ?></div><?php endif; ?>
 
-        <?php if ($page === 'drafts'): ?>
+        <?php if ($page === 'drafts'):
+            $pageUrl = static function (int $p) use ($draftDate, $perPage): string {
+                return 'admin.php?' . http_build_query(['action' => 'appemail', 'page' => 'drafts', 'date' => $draftDate, 'per_page' => $perPage, 'p' => $p]);
+            };
+            $todayUrl = 'admin.php?' . http_build_query(['action' => 'appemail', 'page' => 'drafts', 'date' => $todayDate, 'per_page' => $perPage]);
+        ?>
             <div class="panel">
                 <h4>Application Email Drafts</h4>
+                <form method="get" action="admin.php" id="aeaFilterForm" style="display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin:0 0 12px;">
+                    <input type="hidden" name="action" value="appemail">
+                    <input type="hidden" name="page" value="drafts">
+                    <label for="aea_date" style="margin:0; font-weight:600;">Application date</label>
+                    <input type="date" name="date" id="aea_date" value="<?= aea_h($draftDate) ?>" onchange="this.form.submit()">
+                    <label for="aea_per_page" style="margin:0; font-weight:600;">Show</label>
+                    <select name="per_page" id="aea_per_page" onchange="this.form.submit()">
+                        <?php foreach ($perPageOpts as $opt): ?>
+                            <option value="<?= $opt ?>"<?= $perPage === $opt ? ' selected' : '' ?>><?= $opt ?></option>
+                        <?php endforeach; ?>
+                    </select>
+                    <span class="muted">rows at once</span>
+                    <button type="submit" class="btn btn-default btn-sm">Show</button>
+                    <?php if ($draftDate !== $todayDate): ?><a class="btn btn-default btn-sm" href="<?= aea_h($todayUrl) ?>">Today</a><?php endif; ?>
+                    <span class="muted">Showing applications for <?= aea_h(date('m/d/Y', strtotime($draftDate))) ?>. Change the date to see older applications.</span>
+                </form>
                 <?php if (!$drafts): ?>
-                    <p class="muted">No drafts yet. Add an application to a requirement and the draft will appear here.</p>
+                    <p class="muted">No application email drafts for <?= aea_h(date('m/d/Y', strtotime($draftDate))) ?>.<?= $draftDate !== $todayDate ? ' <a href="' . aea_h($todayUrl) . '">Show today</a>' : '' ?></p>
                 <?php else: ?>
-                    <p class="muted"><?= $canSeeAll ? 'All application email drafts are shown with the email status.' : 'Your application email drafts are shown with the email status.' ?> Sent = email sent, Not sent = draft not sent yet, Failed = send error. Tick the drafts below to apply a template again or delete them. Sent emails cannot be changed or deleted.</p>
+                    <p class="muted"><?= $canSeeAll ? 'All application email drafts are shown with the email status.' : 'Your application email drafts are shown with the email status.' ?> Click a requirement title to preview it. Upload a resume directly from the list. Tick drafts to apply a template again or delete them. Sent emails cannot be changed or deleted.</p>
                     <form method="post" action="admin.php?action=appemail&amp;page=drafts" id="aeaBulkForm">
                         <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
                         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:0 0 12px;">
@@ -470,13 +655,13 @@ require __DIR__ . '/includes/menu.php';
                                 <thead>
                                     <tr>
                                         <th><input type="checkbox" id="aea_select_all" title="Select all drafts" aria-label="Select all drafts"></th>
-                                        <th>Created</th>
-                                        <th>SM</th>
-                                        <th>Consultant</th>
+                                        <th>SM Name</th>
+                                        <th>Candidate Name</th>
                                         <th>Requirement</th>
                                         <th>To</th>
-                                        <th>From</th>
-                                        <th>Email Status</th>
+                                        <th>Client Email</th>
+                                        <th>Resume</th>
+                                        <th>Sent Status</th>
                                         <th>Action</th>
                                     </tr>
                                 </thead>
@@ -487,15 +672,29 @@ require __DIR__ . '/includes/menu.php';
                                     $statusLabel = $status === 'sent' ? 'Sent' : ($status === 'failed' ? 'Failed' : 'Not sent');
                                     $cname = trim(($d['cfname'] ?? '') . ' ' . ($d['cmname'] ?? '') . ' ' . ($d['clname'] ?? ''));
                                     $selectable = $status !== 'sent' && aea_can_edit($user, $d);
+                                    $rowAtts = $draftAtts[(int)$d['id']] ?? [];
+                                    $attNames = array_map(static function ($a) { return (string)$a['file_name']; }, $rowAtts);
                                 ?>
                                     <tr>
                                         <td><?php if ($selectable): ?><input type="checkbox" name="draft_ids[]" value="<?= (int)$d['id'] ?>" class="aea-draft-check" aria-label="Select draft <?= (int)$d['id'] ?>"><?php endif; ?></td>
-                                        <td><?= aea_h(aea_local($d['created_at'])) ?></td>
                                         <td><?= aea_h($d['sm_name'] ?? '') ?><?php if (!empty($d['creator_name']) && ($d['creator_name'] ?? '') !== ($d['sm_name'] ?? '')): ?><br><span class="muted">by <?= aea_h($d['creator_name']) ?></span><?php endif; ?></td>
                                         <td><?= aea_h($cname) ?></td>
-                                        <td><?= aea_h($d['job_title'] ?? '') ?><?php if (!empty($d['rlocation'])): ?><br><span class="muted"><?= aea_h($d['rlocation']) ?></span><?php endif; ?></td>
+                                        <td>
+                                            <a href="#" class="aea-req-link" data-draft="<?= (int)$d['id'] ?>"><?= aea_h($d['job_title'] ?? 'Requirement') ?></a>
+                                            <?php if (!empty($d['rlocation'])): ?><br><span class="muted"><?= aea_h($d['rlocation']) ?></span><?php endif; ?>
+                                            <?php if (!empty($d['rduration'])): ?><span class="muted"> | <?= aea_h($d['rduration']) ?></span><?php endif; ?>
+                                        </td>
                                         <td><?= aea_h($d['to_email'] ?? '') ?></td>
-                                        <td><?= aea_h($d['from_email'] ?? '') ?></td>
+                                        <td>
+                                            <?= aea_h($d['client_email'] ?? '') ?>
+                                            <?php if (!empty($d['companyname'])): ?><br><span class="muted"><?= aea_h($d['companyname']) ?></span><?php endif; ?>
+                                        </td>
+                                        <td>
+                                            <?php if ($selectable): ?>
+                                                <label class="btn btn-xs btn-default aea-upload-btn">Upload Resume<input type="file" class="aea-resume-input" data-draft="<?= (int)$d['id'] ?>" accept=".pdf,.doc,.docx,.rtf,.txt,.odt" style="display:none;"></label>
+                                            <?php endif; ?>
+                                            <div class="aea-resume-status muted" data-draft="<?= (int)$d['id'] ?>"><?= $attNames ? 'Resume added: ' . aea_h(implode(', ', $attNames)) : 'No resume' ?></div>
+                                        </td>
                                         <td>
                                             <span class="aea-label <?= $cls ?>"><?= aea_h($statusLabel) ?></span>
                                             <?php if ($status === 'sent' && !empty($d['sent_at'])): ?><br><span class="muted"><?= aea_h(aea_local($d['sent_at'])) ?></span><?php endif; ?>
@@ -504,6 +703,7 @@ require __DIR__ . '/includes/menu.php';
                                         <td>
                                             <a class="btn btn-xs btn-primary" href="admin.php?action=appemail&amp;page=edit&amp;id=<?= (int)$d['id'] ?>"><?= $status === 'sent' ? 'Open' : 'Edit' ?></a>
                                             <a class="btn btn-xs btn-default" href="admin.php?action=appemail&amp;page=review&amp;id=<?= (int)$d['id'] ?>">Review</a>
+                                            <?php if ($selectable): ?><button type="button" class="btn btn-xs btn-danger aea-del-btn" data-draft="<?= (int)$d['id'] ?>">Delete</button><?php endif; ?>
                                         </td>
                                     </tr>
                                 <?php endforeach; ?>
@@ -511,17 +711,162 @@ require __DIR__ . '/includes/menu.php';
                             </table>
                         </div>
                     </form>
+                    <?php if ($draftTotal > 0): ?>
+                    <div class="aea-pager" style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-top:12px;">
+                        <span class="muted">Showing <?= $draftShownFrom ?>-<?= $draftShownTo ?> of <?= $draftTotal ?> draft<?= $draftTotal === 1 ? '' : 's' ?> (page <?= $listPage ?> of <?= $draftPages ?>)</span>
+                        <span style="margin-left:auto; display:flex; flex-wrap:wrap; gap:4px; align-items:center;">
+                            <?php if ($listPage > 1): ?>
+                                <a class="btn btn-xs btn-default" href="<?= aea_h($pageUrl(1)) ?>">&laquo; First</a>
+                                <a class="btn btn-xs btn-default" href="<?= aea_h($pageUrl($listPage - 1)) ?>">&lsaquo; Prev</a>
+                            <?php else: ?>
+                                <span class="btn btn-xs btn-default disabled">&laquo; First</span>
+                                <span class="btn btn-xs btn-default disabled">&lsaquo; Prev</span>
+                            <?php endif; ?>
+                            <?php
+                            $startP = max(1, $listPage - 2);
+                            $endP = min($draftPages, $listPage + 2);
+                            if ($startP > 1) {
+                                echo '<a class="btn btn-xs btn-default" href="' . aea_h($pageUrl(1)) . '">1</a>';
+                                if ($startP > 2) echo '<span class="muted">...</span>';
+                            }
+                            for ($pi = $startP; $pi <= $endP; $pi++) {
+                                $cls = $pi === $listPage ? 'btn btn-xs btn-primary' : 'btn btn-xs btn-default';
+                                echo '<a class="' . $cls . '" href="' . aea_h($pageUrl($pi)) . '">' . $pi . '</a>';
+                            }
+                            if ($endP < $draftPages) {
+                                if ($endP < $draftPages - 1) echo '<span class="muted">...</span>';
+                                echo '<a class="btn btn-xs btn-default" href="' . aea_h($pageUrl($draftPages)) . '">' . $draftPages . '</a>';
+                            }
+                            ?>
+                            <?php if ($listPage < $draftPages): ?>
+                                <a class="btn btn-xs btn-default" href="<?= aea_h($pageUrl($listPage + 1)) ?>">Next &rsaquo;</a>
+                                <a class="btn btn-xs btn-default" href="<?= aea_h($pageUrl($draftPages)) ?>">Last &raquo;</a>
+                            <?php else: ?>
+                                <span class="btn btn-xs btn-default disabled">Next &rsaquo;</span>
+                                <span class="btn btn-xs btn-default disabled">Last &raquo;</span>
+                            <?php endif; ?>
+                        </span>
+                    </div>
+                    <?php endif; ?>
+                    <div class="aea-modal" id="aeaReqModal" aria-hidden="true" role="dialog" aria-modal="true" aria-labelledby="aeaReqTitle">
+                        <div class="aea-modal-box">
+                            <div class="aea-modal-head">
+                                <strong id="aeaReqTitle">Requirement</strong>
+                                <button type="button" class="aea-modal-close" aria-label="Close">&times;</button>
+                            </div>
+                            <div class="aea-modal-body" id="aeaReqBody"></div>
+                        </div>
+                    </div>
                     <script>
                     (function(){
+                        var csrf = <?= json_encode($csrf) ?>;
                         var all = document.getElementById('aea_select_all');
-                        if (!all) return;
                         function boxes(){ return Array.prototype.slice.call(document.querySelectorAll('.aea-draft-check')); }
-                        all.addEventListener('change', function(){ boxes().forEach(function(b){ b.checked = all.checked; }); });
-                        document.addEventListener('change', function(e){
-                            if (!e.target || !e.target.classList || !e.target.classList.contains('aea-draft-check')) return;
-                            var list = boxes();
-                            all.checked = list.length > 0 && list.every(function(b){ return b.checked; });
+                        if (all) {
+                            all.addEventListener('change', function(){ boxes().forEach(function(b){ b.checked = all.checked; }); });
+                            document.addEventListener('change', function(e){
+                                if (!e.target || !e.target.classList || !e.target.classList.contains('aea-draft-check')) return;
+                                var list = boxes();
+                                all.checked = list.length > 0 && list.every(function(b){ return b.checked; });
+                            });
+                        }
+                        Array.prototype.slice.call(document.querySelectorAll('.aea-del-btn')).forEach(function(btn){
+                            btn.addEventListener('click', function(){
+                                var id = btn.getAttribute('data-draft');
+                                if (!window.confirm('Delete this draft? This cannot be undone.')) return;
+                                btn.disabled = true;
+                                var fd = new FormData();
+                                fd.append('csrf', csrf);
+                                fd.append('op', 'ajax_delete_draft');
+                                fd.append('draft_id', id);
+                                fetch('admin.php?action=appemail&page=drafts', { method: 'POST', body: fd, credentials: 'same-origin' })
+                                    .then(function(r){ return r.json(); })
+                                    .then(function(res){
+                                        if (!res || !res.ok) throw new Error((res && res.error) || 'Delete failed.');
+                                        var row = btn.closest('tr');
+                                        if (row && row.parentNode) row.parentNode.removeChild(row);
+                                        var tbody = document.querySelector('.aea-wrap table tbody');
+                                        if (tbody && !tbody.querySelector('tr')) {
+                                            var box = tbody.closest('.scroll');
+                                            if (box) {
+                                                var p = document.createElement('p');
+                                                p.className = 'muted';
+                                                p.textContent = 'No drafts yet. Add an application to a requirement and the draft will appear here.';
+                                                box.parentNode.replaceChild(p, box);
+                                            }
+                                        }
+                                    })
+                                    .catch(function(err){
+                                        btn.disabled = false;
+                                        alert('Delete failed: ' + err.message);
+                                    });
+                            });
                         });
+                        Array.prototype.slice.call(document.querySelectorAll('.aea-resume-input')).forEach(function(inp){
+                            inp.addEventListener('change', function(){
+                                var file = inp.files && inp.files[0];
+                                if (!file) return;
+                                var id = inp.getAttribute('data-draft');
+                                var cell = document.querySelector('.aea-resume-status[data-draft="' + id + '"]');
+                                if (cell) { cell.textContent = 'Uploading ' + file.name + '...'; cell.className = 'aea-resume-status muted'; cell.style.color = ''; }
+                                var fd = new FormData();
+                                fd.append('csrf', csrf);
+                                fd.append('op', 'ajax_upload_resume');
+                                fd.append('draft_id', id);
+                                fd.append('resume_file', file);
+                                fetch('admin.php?action=appemail&page=drafts', { method: 'POST', body: fd, credentials: 'same-origin' })
+                                    .then(function(r){ return r.json(); })
+                                    .then(function(res){
+                                        if (!res || !res.ok) throw new Error((res && res.error) || 'Upload failed.');
+                                        if (cell) {
+                                            cell.textContent = 'Resume added: ' + (res.names || []).join(', ');
+                                            cell.className = 'aea-resume-status';
+                                            cell.style.color = '#1e7e34';
+                                        }
+                                    })
+                                    .catch(function(err){
+                                        if (cell) { cell.textContent = 'Upload failed: ' + err.message; cell.style.color = '#b42318'; }
+                                        alert('Resume upload failed: ' + err.message);
+                                    })
+                                    .finally(function(){ inp.value = ''; });
+                            });
+                        });
+                        var modal = document.getElementById('aeaReqModal');
+                        var modalBody = document.getElementById('aeaReqBody');
+                        var modalTitle = document.getElementById('aeaReqTitle');
+                        if (modal) {
+                            var openReq = function(id){
+                                modal.classList.add('open');
+                                modal.setAttribute('aria-hidden', 'false');
+                                modalTitle.textContent = 'Requirement';
+                                modalBody.innerHTML = '<p class="muted">Loading...</p>';
+                                fetch('admin.php?action=appemail&page=req_preview&id=' + encodeURIComponent(id), { credentials: 'same-origin' })
+                                    .then(function(r){ return r.json(); })
+                                    .then(function(res){
+                                        if (!res || !res.ok) throw new Error((res && res.error) || 'Could not load the requirement.');
+                                        modalTitle.textContent = res.title || 'Requirement';
+                                        modalBody.innerHTML = res.html || '';
+                                    })
+                                    .catch(function(err){
+                                        modalBody.innerHTML = '';
+                                        var p = document.createElement('p');
+                                        p.className = 'muted';
+                                        p.textContent = err.message;
+                                        modalBody.appendChild(p);
+                                    });
+                            };
+                            var closeReq = function(){
+                                modal.classList.remove('open');
+                                modal.setAttribute('aria-hidden', 'true');
+                            };
+                            Array.prototype.slice.call(document.querySelectorAll('.aea-req-link')).forEach(function(a){
+                                a.addEventListener('click', function(e){ e.preventDefault(); openReq(a.getAttribute('data-draft')); });
+                            });
+                            var closeBtn = modal.querySelector('.aea-modal-close');
+                            if (closeBtn) closeBtn.addEventListener('click', closeReq);
+                            modal.addEventListener('click', function(e){ if (e.target === modal) closeReq(); });
+                            document.addEventListener('keydown', function(e){ if (e.key === 'Escape' && modal.classList.contains('open')) closeReq(); });
+                        }
                     })();
                     </script>
                 <?php endif; ?>
@@ -531,6 +876,8 @@ require __DIR__ . '/includes/menu.php';
             $draftId = (int)$draft['id'];
             $atts = aea_attachments($draftId);
             $consultantName = trim(($draft['cfname'] ?? '') . ' ' . ($draft['cmname'] ?? '') . ' ' . ($draft['clname'] ?? ''));
+            [$smtpFromDisp, $smtpFromNameDisp] = aea_smtp_sender();
+            $editMethod = (($draft['send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
             $activeTokenEmails = [];
             foreach ($tokens as $t) { if ((int)$t['active'] === 1) $activeTokenEmails[strtolower($t['email'])] = $t; }
             $resumeRel = '';
@@ -561,6 +908,20 @@ require __DIR__ . '/includes/menu.php';
                     <input type="hidden" name="draft_id" value="<?= $draftId ?>">
 
                     <div class="aea-field">
+                        <label for="aea_send_method">Send via</label>
+                        <select name="send_method" id="aea_send_method">
+                            <option value="gmail"<?= $editMethod === 'gmail' ? ' selected' : '' ?>>Gmail API (connected Gmail account)</option>
+                            <option value="smtp"<?= $editMethod === 'smtp' ? ' selected' : '' ?>>SMTP (settings account)</option>
+                        </select>
+                        <span class="muted">Choose Gmail API to send from a connected Gmail account, or SMTP to send with the SMTP account in Settings<?= aea_smtp_configured() ? '' : ' (SMTP is not configured yet)' ?>.</span>
+                    </div>
+
+                    <div class="aea-box" id="aea_smtp_note" style="margin-bottom:12px; display:none;">
+                        <strong>SMTP sender:</strong> <?= $smtpFromDisp !== '' ? aea_h($smtpFromDisp . ($smtpFromNameDisp !== '' ? ' (' . $smtpFromNameDisp . ')' : '')) : 'Not configured' ?>
+                        <span class="muted">Change the SMTP account in <a href="admin.php?action=appemail&amp;page=settings">Settings</a>. To, CC, BCC, subject, body and attachments work the same way.</span>
+                    </div>
+
+                    <div class="aea-field" id="aea_from_wrap">
                         <label for="aea_from">From (connected Gmail account)</label>
                         <select name="from_email" id="aea_from">
                             <?php if (!$activeTokenEmails): ?>
@@ -581,8 +942,8 @@ require __DIR__ . '/includes/menu.php';
                     </div>
 
                     <div class="aea-field">
-                        <label for="aea_to">To (consultant marketing email)</label>
-                        <input type="text" name="to_email" id="aea_to" value="<?= aea_h($draft['to_email'] ?? '') ?>" placeholder="consultant@example.com">
+                        <label for="aea_to">To (any email address)</label>
+                        <input type="text" name="to_email" id="aea_to" value="<?= aea_h($draft['to_email'] ?? '') ?>" placeholder="name@example.com">
                     </div>
 
                     <div class="aea-grid">
@@ -625,7 +986,7 @@ require __DIR__ . '/includes/menu.php';
                     <div class="aea-field">
                         <label for="aea_body">Message</label>
                         <textarea class="ckeditor" name="body" id="aea_body" rows="16"><?= aea_h($draft['body'] ?? '') ?></textarea>
-                        <span class="muted">When you paste a job description here, lines with job title, location, duration, job type or end client are removed. Those fields are already in the template above.</span>
+                        <span class="muted">When you paste a job description here, repeated job title and location lines, client names, duration, rate or salary, email or phone lines and symbol characters are removed. The whole email uses Arial 10.</span>
                     </div>
 
                     <div class="aea-field">
@@ -668,6 +1029,21 @@ require __DIR__ . '/includes/menu.php';
                 </form>
                 <?php endif; ?>
             </div>
+            <script>
+            (function(){
+                var sel = document.getElementById('aea_send_method');
+                var wrap = document.getElementById('aea_from_wrap');
+                var note = document.getElementById('aea_smtp_note');
+                if (!sel || !wrap) return;
+                function sync(){
+                    var smtp = sel.value === 'smtp';
+                    wrap.style.display = smtp ? 'none' : '';
+                    if (note) note.style.display = smtp ? '' : 'none';
+                }
+                sel.addEventListener('change', sync);
+                sync();
+            })();
+            </script>
 
         <?php elseif ($page === 'review' && $draft):
             $draftId = (int)$draft['id'];
@@ -675,25 +1051,49 @@ require __DIR__ . '/includes/menu.php';
             $consultantName = trim(($draft['cfname'] ?? '') . ' ' . ($draft['cmname'] ?? '') . ' ' . ($draft['clname'] ?? ''));
             $status = (string)$draft['status'];
             $cls = $status === 'sent' ? 'aea-sent' : ($status === 'failed' ? 'aea-failed' : 'aea-draft');
+            $reviewMethod = (($draft['send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
+            if ($reviewMethod === 'smtp') { [$reviewFrom] = aea_smtp_sender(); } else { $reviewFrom = (string)($draft['from_email'] ?? ''); }
+            $visibleIds = aea_visible_draft_ids($user, $canSeeAll);
+            $pos = array_search($draftId, $visibleIds, true);
+            $prevId = ($pos !== false && $pos > 0) ? $visibleIds[$pos - 1] : 0;
+            $nextId = ($pos !== false && $pos < count($visibleIds) - 1) ? $visibleIds[$pos + 1] : 0;
+            $posLabel = $pos !== false ? 'Email ' . ((int)$pos + 1) . ' of ' . count($visibleIds) : '';
         ?>
             <div class="panel">
                 <h4>Review Email - <?= aea_h($draft['job_title'] ?? 'Requirement') ?>
                     <span class="aea-label <?= $cls ?>" style="margin-left:8px;"><?= aea_h(strtoupper($status)) ?></span>
+                    <?php if ($posLabel !== ''): ?><span class="muted" style="font-weight:400; margin-left:8px;"><?= aea_h($posLabel) ?></span><?php endif; ?>
                 </h4>
+                <div class="aea-actions" style="margin:0 0 12px;">
+                    <?php if ($prevId > 0): ?>
+                        <a class="btn btn-default" href="admin.php?action=appemail&amp;page=review&amp;id=<?= $prevId ?>">&laquo; Previous</a>
+                    <?php else: ?>
+                        <span class="btn btn-default disabled" aria-disabled="true">&laquo; Previous</span>
+                    <?php endif; ?>
+                    <?php if ($nextId > 0): ?>
+                        <a class="btn btn-primary" href="admin.php?action=appemail&amp;page=review&amp;id=<?= $nextId ?>">Next &raquo;</a>
+                    <?php else: ?>
+                        <span class="btn btn-default disabled" aria-disabled="true">Next &raquo;</span>
+                    <?php endif; ?>
+                    <a class="btn btn-default" href="admin.php?action=appemail&amp;page=drafts">Back to Drafts</a>
+                </div>
                 <?php if ($status === 'sent'): ?>
-                    <div class="alert alert-success">Sent on <?= aea_h(aea_local($draft['sent_at'])) ?><?= !empty($draft['gmail_message_id']) ? ' (Gmail message ID: ' . aea_h($draft['gmail_message_id']) . ')' : '' ?>.</div>
+                    <div class="alert alert-success">Sent on <?= aea_h(aea_local($draft['sent_at'])) ?><?= !empty($draft['gmail_message_id']) ? ' (Message ID: ' . aea_h($draft['gmail_message_id']) . ')' : '' ?>.</div>
                 <?php elseif ($status === 'failed' && !empty($draft['last_error'])): ?>
                     <div class="alert alert-danger">Last send failed: <?= aea_h($draft['last_error']) ?></div>
                 <?php endif; ?>
 
                 <div class="scroll">
                     <table class="aea-meta">
-                        <tr><th>From</th><td><?= aea_h($draft['from_email'] ?? '') ?></td></tr>
+                        <tr><th>Send via</th><td><?= $reviewMethod === 'smtp' ? 'SMTP' : 'Gmail API' ?></td></tr>
+                        <tr><th>From</th><td><?= aea_h($reviewFrom) ?></td></tr>
                         <tr><th>To</th><td><?= aea_h($draft['to_email'] ?? '') ?></td></tr>
                         <tr><th>CC</th><td><?= aea_h($draft['cc_emails'] ?? '') ?></td></tr>
                         <tr><th>BCC</th><td><?= aea_h($draft['bcc_emails'] ?? '') ?></td></tr>
                         <tr><th>Subject</th><td><?= aea_h($draft['subject'] ?? '') ?></td></tr>
                         <tr><th>Consultant</th><td><?= aea_h($consultantName) ?></td></tr>
+                        <tr><th>SM</th><td><?= aea_h($draft['sm_name'] ?? '') ?></td></tr>
+                        <tr><th>Client Email</th><td><?= aea_h(trim((string)($draft['client_email'] ?? '') . (!empty($draft['companyname']) ? ' (' . $draft['companyname'] . ')' : ''))) ?></td></tr>
                         <tr><th>Attachments</th><td>
                             <?php if ($atts): ?>
                                 <?php foreach ($atts as $a): ?>
@@ -711,12 +1111,20 @@ require __DIR__ . '/includes/menu.php';
 
                 <div class="aea-actions" style="margin-top:16px;">
                     <?php if ($status !== 'sent'): ?>
-                        <form method="post" action="admin.php?action=appemail&amp;page=review&amp;id=<?= $draftId ?>" style="display:inline-block;" onsubmit="return confirm('Send this email now from <?= aea_h($draft['from_email'] ?? '') ?>?');">
+                        <form method="post" action="admin.php?action=appemail&amp;page=review&amp;id=<?= $draftId ?>" style="display:inline-block;" onsubmit="return confirm('Send this email now via <?= $reviewMethod === 'smtp' ? 'SMTP' : 'Gmail API' ?> from <?= aea_h($reviewFrom) ?>?');">
                             <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
                             <input type="hidden" name="draft_id" value="<?= $draftId ?>">
                             <button type="submit" name="op" value="confirm_send" class="btn btn-success">Send Email</button>
                         </form>
                         <a class="btn btn-primary" href="admin.php?action=appemail&amp;page=edit&amp;id=<?= $draftId ?>">Back to Edit</a>
+                    <?php endif; ?>
+                </div>
+                <div class="aea-actions" style="margin-top:10px;">
+                    <?php if ($prevId > 0): ?>
+                        <a class="btn btn-default" href="admin.php?action=appemail&amp;page=review&amp;id=<?= $prevId ?>">&laquo; Previous</a>
+                    <?php endif; ?>
+                    <?php if ($nextId > 0): ?>
+                        <a class="btn btn-primary" href="admin.php?action=appemail&amp;page=review&amp;id=<?= $nextId ?>">Next &raquo;</a>
                     <?php endif; ?>
                     <a class="btn btn-default" href="admin.php?action=appemail&amp;page=drafts">Back to Drafts</a>
                 </div>
@@ -874,8 +1282,10 @@ require __DIR__ . '/includes/menu.php';
 
         <?php elseif ($page === 'settings'):
             $secretSaved = trim((string)($settings['google_client_secret_enc'] ?? '')) !== '';
+            $smtpSecretSaved = trim((string)($settings['smtp_password_enc'] ?? '')) !== '';
             $redirectUri = aea_redirect_uri();
         $activeCcGroupId = (int)($settings['default_cc_group_id'] ?? 0);
+        $defaultSendMethod = (($settings['default_send_method'] ?? 'gmail') === 'smtp') ? 'smtp' : 'gmail';
         ?>
             <div class="panel">
                 <h4>Gmail Connections (OAuth)</h4>
@@ -962,6 +1372,15 @@ require __DIR__ . '/includes/menu.php';
                         </select>
                     </div>
 
+                    <div class="aea-field">
+                        <label for="aea_default_send_method">Default send method for new drafts</label>
+                        <select id="aea_default_send_method" name="default_send_method">
+                            <option value="gmail"<?= $defaultSendMethod === 'gmail' ? ' selected' : '' ?>>Gmail API</option>
+                            <option value="smtp"<?= $defaultSendMethod === 'smtp' ? ' selected' : '' ?>>SMTP</option>
+                        </select>
+                        <span class="muted">Each draft can still choose Gmail API or SMTP before sending.</span>
+                    </div>
+
                     <h4 style="margin-top:20px;">Google OAuth (Gmail API)</h4>
                     <ol class="aea-steps muted">
                         <li>Open Google Cloud Console, create a project and enable the <strong>Gmail API</strong>.</li>
@@ -986,6 +1405,50 @@ require __DIR__ . '/includes/menu.php';
                                 <label style="display:inline; font-weight:400; margin-top:4px;"><input type="checkbox" name="clear_google_secret" value="1"> Remove saved Client Secret</label>
                             <?php endif; ?>
                         </div>
+                    </div>
+
+                    <h4 style="margin-top:20px;">SMTP Settings</h4>
+                    <p class="muted">Send email through your SMTP server. Select SMTP on a draft, or set it as the default method above. For Gmail SMTP use an App Password.</p>
+                    <div class="aea-grid">
+                        <div class="aea-field">
+                            <label for="aea_smtp_host">SMTP server</label>
+                            <input type="text" id="aea_smtp_host" name="smtp_host" maxlength="150" value="<?= aea_h($settings['smtp_host'] ?? '') ?>" placeholder="smtp.gmail.com">
+                        </div>
+                        <div class="aea-field">
+                            <label for="aea_smtp_port">Port</label>
+                            <input type="number" id="aea_smtp_port" name="smtp_port" min="1" max="65535" value="<?= (int)($settings['smtp_port'] ?? 587) ?>">
+                        </div>
+                    </div>
+                    <div class="aea-grid">
+                        <div class="aea-field">
+                            <label for="aea_smtp_secure">Security</label>
+                            <select id="aea_smtp_secure" name="smtp_secure">
+                                <option value="tls"<?= ($settings['smtp_secure'] ?? 'tls') === 'tls' ? ' selected' : '' ?>>STARTTLS (port 587)</option>
+                                <option value="ssl"<?= ($settings['smtp_secure'] ?? '') === 'ssl' ? ' selected' : '' ?>>SSL/TLS (port 465)</option>
+                                <option value="none"<?= ($settings['smtp_secure'] ?? '') === 'none' ? ' selected' : '' ?>>None</option>
+                            </select>
+                        </div>
+                        <div class="aea-field">
+                            <label for="aea_smtp_username">SMTP username</label>
+                            <input type="text" id="aea_smtp_username" name="smtp_username" autocomplete="off" maxlength="254" value="<?= aea_h($settings['smtp_username'] ?? '') ?>" placeholder="user@example.com">
+                        </div>
+                    </div>
+                    <div class="aea-grid">
+                        <div class="aea-field">
+                            <label for="aea_smtp_password">SMTP password</label>
+                            <input type="password" id="aea_smtp_password" name="smtp_password" autocomplete="new-password" placeholder="<?= $smtpSecretSaved ? 'Saved - leave blank to keep' : 'Enter SMTP password' ?>">
+                            <?php if ($smtpSecretSaved): ?>
+                                <label style="display:inline; font-weight:400; margin-top:4px;"><input type="checkbox" name="clear_smtp_password" value="1"> Remove saved SMTP password</label>
+                            <?php endif; ?>
+                        </div>
+                        <div class="aea-field">
+                            <label for="aea_smtp_from_email">From email</label>
+                            <input type="email" id="aea_smtp_from_email" name="smtp_from_email" maxlength="254" value="<?= aea_h($settings['smtp_from_email'] ?? '') ?>" placeholder="same as username">
+                        </div>
+                    </div>
+                    <div class="aea-field">
+                        <label for="aea_smtp_from_name">From name</label>
+                        <input type="text" id="aea_smtp_from_name" name="smtp_from_name" maxlength="150" value="<?= aea_h($settings['smtp_from_name'] ?? '') ?>" placeholder="Metahorizon">
                     </div>
 
                     <button type="submit" class="btn btn-primary">Save Settings</button>
