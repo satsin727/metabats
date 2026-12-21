@@ -162,6 +162,9 @@ function aea_schema(): void {
             name VARCHAR(150) NOT NULL,
             subject VARCHAR(255) NOT NULL,
             body MEDIUMTEXT NOT NULL,
+            default_to VARCHAR(254) NOT NULL DEFAULT '',
+            default_cc TEXT NULL,
+            default_bcc TEXT NULL,
             is_default TINYINT(1) NOT NULL DEFAULT 0,
             active TINYINT(1) NOT NULL DEFAULT 1,
             created_at DATETIME NULL,
@@ -219,6 +222,9 @@ function aea_schema(): void {
         ['aea_settings', 'smtp_from_name', "ALTER TABLE aea_settings ADD COLUMN smtp_from_name VARCHAR(150) NOT NULL DEFAULT ''"],
         ['aea_settings', 'default_send_method', "ALTER TABLE aea_settings ADD COLUMN default_send_method VARCHAR(10) NOT NULL DEFAULT 'gmail'"],
         ['aea_drafts', 'send_method', "ALTER TABLE aea_drafts ADD COLUMN send_method VARCHAR(10) NOT NULL DEFAULT 'gmail'"],
+        ['aea_templates', 'default_to', "ALTER TABLE aea_templates ADD COLUMN default_to VARCHAR(254) NOT NULL DEFAULT ''"],
+        ['aea_templates', 'default_cc', 'ALTER TABLE aea_templates ADD COLUMN default_cc TEXT NULL'],
+        ['aea_templates', 'default_bcc', 'ALTER TABLE aea_templates ADD COLUMN default_bcc TEXT NULL'],
     ];
     foreach ($alters as $alt) {
         try {
@@ -617,6 +623,9 @@ function aea_placeholders(array $ctx, bool $html): array {
         return $html ? htmlspecialchars($v, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8') : $v;
     };
     $name = trim(preg_replace('/\s+/', ' ', trim(($ctx['cfname'] ?? '') . ' ' . ($ctx['cmname'] ?? '') . ' ' . ($ctx['clname'] ?? ''))));
+    // {{consultant_name}} shows the first name only, for example "John".
+    $firstName = trim((string)($ctx['cfname'] ?? ''));
+    if ($firstName === '') { $firstName = (string)(explode(' ', $name)[0] ?? ''); }
     $jobType = aea_jobtype_label($ctx['jobtype'] ?? 0);
     if ($jobType === '') $jobType = (string)($ctx['emp_type'] ?? '');
     // Header values must not contain email addresses, phone numbers or symbol characters.
@@ -645,12 +654,30 @@ function aea_placeholders(array $ctx, bool $html): array {
         '{{end_client_line}}'  => $endLine,
         '{{client}}'           => $e($company),
         '{{skill}}'            => $e((string)($ctx['skillname'] ?? '')),
-        '{{consultant_name}}'  => $e($name),
+        '{{consultant_name}}'  => $e($firstName),
         '{{consultant_email}}' => $e((string)($ctx['cm_email'] ?? '')),
         '{{sm_name}}'          => $e((string)($ctx['sm_name'] ?? '')),
         '{{sm_email}}'         => $e((string)($ctx['sm_email'] ?? '')),
         '{{date}}'             => $e(date('m/d/Y')),
     ];
+}
+
+/** Default To, CC and BCC saved on a template (empty when not set). */
+function aea_template_defaults(array $tpl): array {
+    $out = ['to' => '', 'cc' => '', 'bcc' => ''];
+    $map = ['to' => 'default_to', 'cc' => 'default_cc', 'bcc' => 'default_bcc'];
+    foreach ($map as $key => $col) {
+        $raw = trim((string)($tpl[$col] ?? ''));
+        if ($raw === '') continue;
+        try {
+            $v = aea_parse_emails($raw, 'template default ' . strtoupper($key));
+        } catch (Throwable $e) {
+            continue;
+        }
+        if ($key === 'to' && strpos($v, ',') !== false) continue;
+        $out[$key] = $v;
+    }
+    return $out;
 }
 
 function aea_render_template(array $tpl, array $ctx): array {
@@ -922,23 +949,33 @@ function aea_create_draft_for_app(int $appId, ?int $smUid = null): int {
     $smUid = ($smUid !== null && $smUid > 0) ? $smUid : (int)$ctx['sm_uid'];
     if ($smUid <= 0) $smUid = (int)($ctx['sm_uid'] ?? 0);
 
+    $settings = aea_settings();
+    $tpl = aea_default_template((int)($settings['default_template_id'] ?? 0));
+    $tplDef = $tpl ? aea_template_defaults($tpl) : ['to' => '', 'cc' => '', 'bcc' => ''];
+
     $to = trim((string)($ctx['cm_email'] ?? ''));
     if ($to === '0') $to = '';
     if ($to !== '' && !filter_var($to, FILTER_VALIDATE_EMAIL)) $to = '';
+    if ($tplDef['to'] !== '') $to = $tplDef['to'];
 
-    // BCC: the SM who added the application to the role.
+    // BCC: the SM who added the application to the role, plus the template default BCC.
     $bcc = '';
     $smEmail = trim((string)($ctx['sm_email'] ?? ''));
     if ($smEmail !== '' && filter_var($smEmail, FILTER_VALIDATE_EMAIL)) $bcc = $smEmail;
 
-    $settings = aea_settings();
     $cc = '';
     try {
         $ccGroup = aea_default_cc_group();
         if ($ccGroup) $cc = aea_parse_emails((string)($ccGroup['emails'] ?? ''), 'CC group');
     } catch (Throwable $e) { $cc = ''; }
+    if ($tplDef['cc'] !== '') $cc = $tplDef['cc'];
+    if ($tplDef['bcc'] !== '') {
+        $bcc = $tplDef['bcc'];
+        if ($smEmail !== '' && filter_var($smEmail, FILTER_VALIDATE_EMAIL)) {
+            try { $bcc = aea_parse_emails($bcc . ', ' . $smEmail, 'BCC'); } catch (Throwable $e) { /* keep template BCC */ }
+        }
+    }
 
-    $tpl = aea_default_template((int)($settings['default_template_id'] ?? 0));
     if ($tpl) {
         [$subject, $body] = aea_render_template($tpl, $ctx);
     } else {
@@ -1131,11 +1168,11 @@ function aea_smtp_configured(): bool {
 }
 
 /** Send one draft through SMTP using the SMTP settings. Returns ['id' => ..., 'sent_at' => ...]. */
-function aea_send_draft_smtp(int $draftId): array {
+function aea_send_draft_smtp(int $draftId, bool $resend = false): array {
     $db = aea_db();
     $draft = aea_draft($draftId);
     if (!$draft) throw new RuntimeException('Draft not found.');
-    if (($draft['status'] ?? '') === 'sent') throw new RuntimeException('This email was already sent.');
+    if (!$resend && ($draft['status'] ?? '') === 'sent') throw new RuntimeException('This email was already sent.');
     $s = aea_settings();
     $host = trim((string)($s['smtp_host'] ?? ''));
     $port = (int)($s['smtp_port'] ?? 587);
@@ -1203,27 +1240,40 @@ function aea_send_draft_smtp(int $draftId): array {
         $mail->send();
     } catch (Throwable $e) {
         $msg = substr($e->getMessage(), 0, 800);
-        $db->prepare('UPDATE aea_drafts SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status <> ?')
-           ->execute(['failed', $msg, aea_now(), $draftId, 'sent']);
+        if ($resend) {
+            $db->prepare('UPDATE aea_drafts SET last_error = ?, updated_at = ? WHERE id = ?')
+               ->execute([$msg, aea_now(), $draftId]);
+        } else {
+            $db->prepare('UPDATE aea_drafts SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status <> ?')
+               ->execute(['failed', $msg, aea_now(), $draftId, 'sent']);
+        }
         throw new RuntimeException('SMTP send failed: ' . $msg);
     }
     $now = aea_now();
     $msgId = substr((string)$mail->getLastMessageID(), 0, 100);
-    $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
-       ->execute([$now, $msgId, $now, $draftId]);
+    if ($resend) {
+        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, last_error = NULL, updated_at = ? WHERE id = ?")
+           ->execute([$now, $msgId, $now, $draftId]);
+    } else {
+        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
+           ->execute([$now, $msgId, $now, $draftId]);
+    }
     return ['id' => $msgId, 'sent_at' => $now];
 }
 
 /** Send one draft through the selected method (Gmail API or SMTP). */
-function aea_send_draft(int $draftId): array {
+function aea_send_draft(int $draftId, bool $resend = false): array {
     $db = aea_db();
     $draft = aea_draft($draftId);
     if (!$draft) throw new RuntimeException('Draft not found.');
-    if (($draft['status'] ?? '') === 'sent') {
+    if (!$resend && ($draft['status'] ?? '') === 'sent') {
         throw new RuntimeException('This email was already sent.');
     }
+    if (!aea_attachments($draftId)) {
+        throw new RuntimeException('Upload a resume before sending this email.');
+    }
     if (($draft['send_method'] ?? 'gmail') === 'smtp') {
-        return aea_send_draft_smtp($draftId);
+        return aea_send_draft_smtp($draftId, $resend);
     }
     $fromEmail = trim((string)$draft['from_email']);
     $token = aea_token_row_by_email($fromEmail);
@@ -1247,12 +1297,31 @@ function aea_send_draft(int $draftId): array {
     $data = json_decode((string)$resp, true);
     if ($code !== 200 || empty($data['id'])) {
         $msg = (string)($data['error']['message'] ?? $data['error_description'] ?? $data['error'] ?? ('HTTP ' . $code));
-        $db->prepare('UPDATE aea_drafts SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status <> ?')
-           ->execute(['failed', $msg, aea_now(), $draftId, 'sent']);
+        if ($resend) {
+            $db->prepare('UPDATE aea_drafts SET last_error = ?, updated_at = ? WHERE id = ?')
+               ->execute([$msg, aea_now(), $draftId]);
+        } else {
+            $db->prepare('UPDATE aea_drafts SET status = ?, last_error = ?, updated_at = ? WHERE id = ? AND status <> ?')
+               ->execute(['failed', $msg, aea_now(), $draftId, 'sent']);
+        }
         throw new RuntimeException('Gmail send failed: ' . $msg);
     }
     $now = aea_now();
-    $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, gmail_thread_id = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
-       ->execute([$now, (string)$data['id'], (string)($data['threadId'] ?? ''), $now, $draftId]);
+    if ($resend) {
+        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, gmail_thread_id = ?, last_error = NULL, updated_at = ? WHERE id = ?")
+           ->execute([$now, (string)$data['id'], (string)($data['threadId'] ?? ''), $now, $draftId]);
+    } else {
+        $db->prepare("UPDATE aea_drafts SET status = 'sent', sent_at = ?, gmail_message_id = ?, gmail_thread_id = ?, last_error = NULL, updated_at = ? WHERE id = ? AND status <> 'sent'")
+           ->execute([$now, (string)$data['id'], (string)($data['threadId'] ?? ''), $now, $draftId]);
+    }
     return ['id' => (string)$data['id'], 'sent_at' => $now];
+}
+
+/** Send a sent email again with the saved To, CC, BCC, subject, body and attachments. */
+function aea_resend_draft(int $draftId): array {
+    $draft = aea_draft($draftId);
+    if (!$draft) throw new RuntimeException('Draft not found.');
+    if (($draft['status'] ?? '') !== 'sent') throw new RuntimeException('Only sent emails can be resent.');
+    if (!aea_attachments($draftId)) throw new RuntimeException('This email has no resume attachment, so it cannot be sent again.');
+    return aea_send_draft($draftId, true);
 }

@@ -124,6 +124,43 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['op'] ?? '') === 'a
     exit;
 }
 
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['op'] ?? '') === 'ajax_send_draft') {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        aea_verify_csrf();
+        $id = (int)($_POST['draft_id'] ?? 0);
+        $draft = aea_draft($id);
+        if (!$draft) throw new RuntimeException('Draft not found.');
+        if (!aea_can_edit($user, $draft)) throw new RuntimeException('You cannot send this draft.');
+        if ($draft['status'] === 'sent') throw new RuntimeException('This email was already sent.');
+        if (!aea_attachments($id)) throw new RuntimeException('Upload a resume before sending this email.');
+        aea_send_draft($id);
+        $fresh = aea_draft($id);
+        echo json_encode(['ok' => true, 'id' => $id, 'sent_label' => aea_local($fresh['sent_at'] ?? '')]);
+    } catch (Throwable $e) {
+        echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
+    }
+    exit;
+}
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['op'] ?? '') === 'ajax_resend_draft') {
+    header('Content-Type: application/json; charset=utf-8');
+    try {
+        aea_verify_csrf();
+        $id = (int)($_POST['draft_id'] ?? 0);
+        $draft = aea_draft($id);
+        if (!$draft) throw new RuntimeException('Draft not found.');
+        if (!aea_can_edit($user, $draft)) throw new RuntimeException('You cannot resend this email.');
+        if ($draft['status'] !== 'sent') throw new RuntimeException('Only sent emails can be resent.');
+        aea_resend_draft($id);
+        $fresh = aea_draft($id);
+        echo json_encode(['ok' => true, 'id' => $id, 'sent_label' => aea_local($fresh['sent_at'] ?? '')]);
+    } catch (Throwable $e) {
+        echo json_encode(['ok' => false, 'error' => $e->getMessage()]);
+    }
+    exit;
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $op = (string)($_POST['op'] ?? '');
     try {
@@ -194,9 +231,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $ctx = aea_draft_context((int)$draft['app_id']);
             if (!$ctx) throw new RuntimeException('Application details were not found for this draft.');
             [$newSubject, $newBody] = aea_render_template($tpl, $ctx);
-            $db->prepare('UPDATE aea_drafts SET subject = ?, body = ?, template_id = ?, updated_at = ? WHERE id = ?')
-               ->execute([$newSubject, $newBody, $tid, aea_now(), $id]);
+            $defs = aea_template_defaults($tpl);
+            $toEmail = (string)($draft['to_email'] ?? '');
+            $ccEmails = (string)($draft['cc_emails'] ?? '');
+            $bccEmails = (string)($draft['bcc_emails'] ?? '');
+            if ($toEmail === '' && $defs['to'] !== '') $toEmail = $defs['to'];
+            if ($ccEmails === '' && $defs['cc'] !== '') $ccEmails = $defs['cc'];
+            if ($bccEmails === '' && $defs['bcc'] !== '') $bccEmails = $defs['bcc'];
+            $db->prepare('UPDATE aea_drafts SET to_email = ?, cc_emails = ?, bcc_emails = ?, subject = ?, body = ?, template_id = ?, updated_at = ? WHERE id = ?')
+               ->execute([$toEmail, $ccEmails, $bccEmails, $newSubject, $newBody, $tid, aea_now(), $id]);
             aea_redirect('edit', 'Template applied. Check the email before you send it.', '', $id);
+        }
+
+        if ($op === 'confirm_resend') {
+            $id = (int)($_POST['draft_id'] ?? 0);
+            $draft = aea_draft($id);
+            if (!$draft) throw new RuntimeException('Draft not found.');
+            if (!aea_can_edit($user, $draft)) throw new RuntimeException('You cannot resend this email.');
+            aea_resend_draft($id);
+            $backPage = ((string)($_POST['return_page'] ?? '') === 'edit') ? 'edit' : 'review';
+            aea_redirect($backPage, 'Email sent again.', '', $id);
         }
 
         if ($op === 'confirm_send') {
@@ -236,8 +290,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $ctx = aea_draft_context((int)$draft['app_id']);
                     if (!$ctx) { $skipped++; continue; }
                     [$newSubject, $newBody] = aea_render_template($tpl, $ctx);
-                    $db->prepare('UPDATE aea_drafts SET subject = ?, body = ?, template_id = ?, updated_at = ? WHERE id = ?')
-                       ->execute([$newSubject, $newBody, $tid, aea_now(), $id]);
+                    $defs = aea_template_defaults($tpl);
+                    $toEmail = (string)($draft['to_email'] ?? '');
+                    $ccEmails = (string)($draft['cc_emails'] ?? '');
+                    $bccEmails = (string)($draft['bcc_emails'] ?? '');
+                    if ($toEmail === '' && $defs['to'] !== '') $toEmail = $defs['to'];
+                    if ($ccEmails === '' && $defs['cc'] !== '') $ccEmails = $defs['cc'];
+                    if ($bccEmails === '' && $defs['bcc'] !== '') $bccEmails = $defs['bcc'];
+                    $db->prepare('UPDATE aea_drafts SET to_email = ?, cc_emails = ?, bcc_emails = ?, subject = ?, body = ?, template_id = ?, updated_at = ? WHERE id = ?')
+                       ->execute([$toEmail, $ccEmails, $bccEmails, $newSubject, $newBody, $tid, aea_now(), $id]);
                     $done++;
                 }
                 $msg = 'Template applied to ' . $done . ' draft' . ($done === 1 ? '' : 's') . '.';
@@ -258,6 +319,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             aea_redirect('drafts', $msg);
         }
 
+        if ($op === 'bulk_send') {
+            $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['draft_ids'] ?? [])))));
+            if (!$ids) throw new RuntimeException('Select at least one draft first.');
+            $sent = 0;
+            $noResume = 0;
+            $skipped = 0;
+            $errors = [];
+            foreach ($ids as $id) {
+                $draft = aea_draft($id);
+                if (!$draft || !aea_can_edit($user, $draft) || $draft['status'] === 'sent') { $skipped++; continue; }
+                if (!aea_attachments($id)) { $noResume++; continue; }
+                try {
+                    aea_send_draft($id);
+                    $sent++;
+                } catch (Throwable $e) {
+                    $errors[] = 'Draft #' . $id . ': ' . $e->getMessage();
+                }
+            }
+            $msg = 'Sent ' . $sent . ' email' . ($sent === 1 ? '' : 's') . '.';
+            if ($noResume > 0) $msg .= ' Skipped ' . $noResume . ' draft' . ($noResume === 1 ? '' : 's') . ' without an uploaded resume.';
+            if ($skipped > 0) $msg .= ' Skipped ' . $skipped . ' draft' . ($skipped === 1 ? '' : 's') . ' (sent or no access).';
+            if ($errors) {
+                aea_redirect('drafts', '', substr($msg . ' Failed: ' . implode(' | ', $errors), 0, 500));
+            }
+            aea_redirect('drafts', $msg);
+        }
+
         if ($op === 'template_save') {
             if (!$isAdmin) throw new RuntimeException('Only administrators can manage templates.');
             $tid = (int)($_POST['template_id'] ?? 0);
@@ -269,6 +357,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             if (strlen($name) > 150) throw new RuntimeException('Template name must be 150 characters or fewer.');
             if (strlen($subject) > 255) throw new RuntimeException('Template subject must be 255 characters or fewer.');
+            $defTo = aea_parse_emails((string)($_POST['default_to'] ?? ''), 'default To');
+            if (strpos($defTo, ',') !== false) throw new RuntimeException('Only one default To address is allowed in a template.');
+            $defCc = aea_parse_emails((string)($_POST['default_cc'] ?? ''), 'default CC');
+            $defBcc = aea_parse_emails((string)($_POST['default_bcc'] ?? ''), 'default BCC');
             $isDefault = !empty($_POST['is_default']) ? 1 : 0;
             $active = (isset($_POST['active']) || $tid === 0) ? 1 : 0;
             $now = aea_now();
@@ -276,11 +368,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             try {
                 if ($isDefault) $db->exec('UPDATE aea_templates SET is_default = 0');
                 if ($tid > 0) {
-                    $db->prepare('UPDATE aea_templates SET name = ?, subject = ?, body = ?, is_default = ?, active = ?, updated_at = ? WHERE id = ?')
-                       ->execute([$name, $subject, $body, $isDefault, $active, $now, $tid]);
+                    $db->prepare('UPDATE aea_templates SET name = ?, subject = ?, body = ?, default_to = ?, default_cc = ?, default_bcc = ?, is_default = ?, active = ?, updated_at = ? WHERE id = ?')
+                       ->execute([$name, $subject, $body, $defTo, $defCc, $defBcc, $isDefault, $active, $now, $tid]);
                 } else {
-                    $db->prepare('INSERT INTO aea_templates (name, subject, body, is_default, active, created_at, updated_at) VALUES (?,?,?,?,?,?,?)')
-                       ->execute([$name, $subject, $body, $isDefault, $active, $now, $now]);
+                    $db->prepare('INSERT INTO aea_templates (name, subject, body, default_to, default_cc, default_bcc, is_default, active, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)')
+                       ->execute([$name, $subject, $body, $defTo, $defCc, $defBcc, $isDefault, $active, $now, $now]);
                     $tid = (int)$db->lastInsertId();
                 }
                 if ($isDefault) $db->prepare('UPDATE aea_settings SET default_template_id = ? WHERE id = 1')->execute([$tid]);
@@ -638,7 +730,7 @@ require __DIR__ . '/includes/menu.php';
                 <?php if (!$drafts): ?>
                     <p class="muted">No application email drafts for <?= aea_h(date('m/d/Y', strtotime($draftDate))) ?>.<?= $draftDate !== $todayDate ? ' <a href="' . aea_h($todayUrl) . '">Show today</a>' : '' ?></p>
                 <?php else: ?>
-                    <p class="muted"><?= $canSeeAll ? 'All application email drafts are shown with the email status.' : 'Your application email drafts are shown with the email status.' ?> Click a requirement title to preview it. Upload a resume directly from the list. Tick drafts to apply a template again or delete them. Sent emails cannot be changed or deleted.</p>
+                    <p class="muted"><?= $canSeeAll ? 'All application email drafts are shown with the email status.' : 'Your application email drafts are shown with the email status.' ?> Click a requirement title to preview it. Upload a resume directly from the list. Tick drafts to send, apply a template again or delete them. A draft needs an uploaded resume before it can be sent. Sent emails cannot be changed or deleted.</p>
                     <form method="post" action="admin.php?action=appemail&amp;page=drafts" id="aeaBulkForm">
                         <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
                         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin:0 0 12px;">
@@ -648,6 +740,7 @@ require __DIR__ . '/includes/menu.php';
                                 <?php endforeach; ?>
                             </select>
                             <button type="submit" name="op" value="bulk_apply_template" class="btn btn-primary" onclick="return confirm('Apply this template to the selected drafts? Their subject and body will be overwritten.');">Apply Template to Selected</button>
+                            <button type="submit" name="op" value="bulk_send" class="btn btn-success" onclick="return confirm('Send the selected emails now? Drafts without an uploaded resume are skipped.');">Send Email to Selected</button>
                             <button type="submit" name="op" value="bulk_delete" class="btn btn-danger" onclick="return confirm('Delete the selected drafts? This cannot be undone.');">Delete Selected</button>
                         </div>
                         <div class="scroll">
@@ -695,14 +788,16 @@ require __DIR__ . '/includes/menu.php';
                                             <?php endif; ?>
                                             <div class="aea-resume-status muted" data-draft="<?= (int)$d['id'] ?>"><?= $attNames ? 'Resume added: ' . aea_h(implode(', ', $attNames)) : 'No resume' ?></div>
                                         </td>
-                                        <td>
+                                        <td class="aea-status-cell">
                                             <span class="aea-label <?= $cls ?>"><?= aea_h($statusLabel) ?></span>
                                             <?php if ($status === 'sent' && !empty($d['sent_at'])): ?><br><span class="muted"><?= aea_h(aea_local($d['sent_at'])) ?></span><?php endif; ?>
                                             <?php if ($status === 'failed' && !empty($d['last_error'])): ?><br><span class="muted" title="<?= aea_h($d['last_error']) ?>"><?= aea_h(substr($d['last_error'], 0, 80)) ?></span><?php endif; ?>
                                         </td>
-                                        <td>
+                                        <td class="aea-action-cell">
                                             <a class="btn btn-xs btn-primary" href="admin.php?action=appemail&amp;page=edit&amp;id=<?= (int)$d['id'] ?>"><?= $status === 'sent' ? 'Open' : 'Edit' ?></a>
                                             <a class="btn btn-xs btn-default" href="admin.php?action=appemail&amp;page=review&amp;id=<?= (int)$d['id'] ?>">Review</a>
+                                            <?php if ($selectable): ?><button type="button" class="btn btn-xs btn-success aea-send-btn" data-draft="<?= (int)$d['id'] ?>">Send</button><?php endif; ?>
+                                            <?php if ($status === 'sent'): ?><button type="button" class="btn btn-xs btn-info aea-resend-btn" data-draft="<?= (int)$d['id'] ?>">Resend</button><?php endif; ?>
                                             <?php if ($selectable): ?><button type="button" class="btn btn-xs btn-danger aea-del-btn" data-draft="<?= (int)$d['id'] ?>">Delete</button><?php endif; ?>
                                         </td>
                                     </tr>
@@ -800,6 +895,78 @@ require __DIR__ . '/includes/menu.php';
                                         btn.disabled = false;
                                         alert('Delete failed: ' + err.message);
                                     });
+                            });
+                        });
+                        Array.prototype.slice.call(document.querySelectorAll('.aea-send-btn')).forEach(function(btn){
+                            btn.addEventListener('click', function(){
+                                var id = btn.getAttribute('data-draft');
+                                if (!window.confirm('Send this email now?')) return;
+                                btn.disabled = true;
+                                var fd = new FormData();
+                                fd.append('csrf', csrf);
+                                fd.append('op', 'ajax_send_draft');
+                                fd.append('draft_id', id);
+                                fetch('admin.php?action=appemail&page=drafts', { method: 'POST', body: fd, credentials: 'same-origin' })
+                                    .then(function(r){ return r.json(); })
+                                    .then(function(res){
+                                        if (!res || !res.ok) throw new Error((res && res.error) || 'Send failed.');
+                                        var row = btn.closest('tr');
+                                        if (!row) return;
+                                        var statusCell = row.querySelector('.aea-status-cell');
+                                        if (statusCell) {
+                                            statusCell.innerHTML = '';
+                                            var lab = document.createElement('span');
+                                            lab.className = 'aea-label aea-sent';
+                                            lab.textContent = 'Sent';
+                                            statusCell.appendChild(lab);
+                                            if (res.sent_label) {
+                                                statusCell.appendChild(document.createElement('br'));
+                                                var when = document.createElement('span');
+                                                when.className = 'muted';
+                                                when.textContent = res.sent_label;
+                                                statusCell.appendChild(when);
+                                            }
+                                        }
+                                        var chk = row.querySelector('.aea-draft-check');
+                                        if (chk && chk.parentNode) chk.parentNode.removeChild(chk);
+                                        var up = row.querySelector('.aea-upload-btn');
+                                        if (up && up.parentNode) up.parentNode.removeChild(up);
+                                        var del = row.querySelector('.aea-del-btn');
+                                        if (del && del.parentNode) del.parentNode.removeChild(del);
+                                        if (btn.parentNode) btn.parentNode.removeChild(btn);
+                                        var editLink = row.querySelector('.aea-action-cell a.btn-primary');
+                                        if (editLink) editLink.textContent = 'Open';
+                                    })
+                                    .catch(function(err){
+                                        btn.disabled = false;
+                                        alert('Send failed: ' + err.message);
+                                    });
+                            });
+                        });
+                        Array.prototype.slice.call(document.querySelectorAll('.aea-resend-btn')).forEach(function(btn){
+                            btn.addEventListener('click', function(){
+                                var id = btn.getAttribute('data-draft');
+                                if (!window.confirm('Send this email again with the same recipients, body and attachments?')) return;
+                                btn.disabled = true;
+                                var fd = new FormData();
+                                fd.append('csrf', csrf);
+                                fd.append('op', 'ajax_resend_draft');
+                                fd.append('draft_id', id);
+                                fetch('admin.php?action=appemail&page=drafts', { method: 'POST', body: fd, credentials: 'same-origin' })
+                                    .then(function(r){ return r.json(); })
+                                    .then(function(res){
+                                        if (!res || !res.ok) throw new Error((res && res.error) || 'Resend failed.');
+                                        var row = btn.closest('tr');
+                                        if (row && res.sent_label) {
+                                            var when = row.querySelector('.aea-status-cell .muted');
+                                            if (when) when.textContent = res.sent_label;
+                                        }
+                                        alert('Email sent again.');
+                                    })
+                                    .catch(function(err){
+                                        alert('Resend failed: ' + err.message);
+                                    })
+                                    .finally(function(){ btn.disabled = false; });
                             });
                         });
                         Array.prototype.slice.call(document.querySelectorAll('.aea-resume-input')).forEach(function(inp){
@@ -902,6 +1069,16 @@ require __DIR__ . '/includes/menu.php';
                     <div class="alert alert-success">This email was sent on <?= aea_h(aea_local($draft['sent_at'])) ?>.</div>
                     <a class="btn btn-primary" href="admin.php?action=appemail&amp;page=review&amp;id=<?= $draftId ?>">View Email</a>
                     <a class="btn btn-default" href="admin.php?action=appemail&amp;page=drafts">Back to Drafts</a>
+                    <?php if ($atts): ?>
+                    <form method="post" action="admin.php?action=appemail&amp;page=edit&amp;id=<?= $draftId ?>" style="display:inline-block;" onsubmit="return confirm('Send this email again with the same recipients, body and attachments?');">
+                        <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
+                        <input type="hidden" name="draft_id" value="<?= $draftId ?>">
+                        <input type="hidden" name="return_page" value="edit">
+                        <button type="submit" name="op" value="confirm_resend" class="btn btn-info">Resend Email</button>
+                    </form>
+                    <?php else: ?>
+                    <p class="muted" style="margin-top:8px;">This email has no resume attachment, so it cannot be sent again.</p>
+                    <?php endif; ?>
                 <?php else: ?>
                 <form method="post" action="admin.php?action=appemail&amp;page=edit&amp;id=<?= $draftId ?>" enctype="multipart/form-data" id="aeaEditForm">
                     <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
@@ -975,7 +1152,7 @@ require __DIR__ . '/includes/menu.php';
                             </select>
                             <button type="submit" name="op" value="apply_template" class="btn btn-default" onclick="return confirm('Replace the subject and body with this template? Your current subject and body will be overwritten.');">Apply Template</button>
                         </div>
-                        <span class="muted">The signature is part of the template body. Placeholders: {{job_title}}, {{location}}, {{duration}}, {{job_type}}, {{job_description}}, {{end_client}}, {{end_client_line}}, {{req_id}}, {{consultant_name}}, {{consultant_email}}, {{sm_name}}, {{sm_email}}, {{client}}, {{skill}}, {{date}}.</span>
+                        <span class="muted">The signature is part of the template body. {{consultant_name}} shows the first name only. Placeholders: {{job_title}}, {{location}}, {{duration}}, {{job_type}}, {{job_description}}, {{end_client}}, {{end_client_line}}, {{req_id}}, {{consultant_name}}, {{consultant_email}}, {{sm_name}}, {{sm_email}}, {{client}}, {{skill}}, {{date}}.</span>
                     </div>
 
                     <div class="aea-field">
@@ -1013,6 +1190,7 @@ require __DIR__ . '/includes/menu.php';
                         <?php endif; ?>
                         <label for="aea_resume" style="font-weight:600;">Add another resume (PDF, DOC, DOCX, RTF, TXT or ODT, max 15 MB)</label>
                         <input type="file" name="resume_file" id="aea_resume" accept=".pdf,.doc,.docx,.rtf,.txt,.odt">
+                        <span class="muted">A resume attachment is required before the email can be sent.</span>
                     </div>
 
                     <div class="aea-actions">
@@ -1110,12 +1288,26 @@ require __DIR__ . '/includes/menu.php';
                 <div class="aea-preview"><?= $draft['body'] ?? '' ?></div>
 
                 <div class="aea-actions" style="margin-top:16px;">
-                    <?php if ($status !== 'sent'): ?>
+                    <?php if ($status === 'sent'): ?>
+                        <?php if ($atts): ?>
+                        <form method="post" action="admin.php?action=appemail&amp;page=review&amp;id=<?= $draftId ?>" style="display:inline-block;" onsubmit="return confirm('Send this email again with the same recipients, body and attachments?');">
+                            <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
+                            <input type="hidden" name="draft_id" value="<?= $draftId ?>">
+                            <button type="submit" name="op" value="confirm_resend" class="btn btn-info">Resend Email</button>
+                        </form>
+                        <?php else: ?>
+                        <div class="alert alert-warning">This email has no resume attachment, so it cannot be sent again.</div>
+                        <?php endif; ?>
+                    <?php else: ?>
+                        <?php if (!$atts): ?>
+                        <div class="alert alert-warning">Upload a resume before sending this email. No email is sent without a resume. <a href="admin.php?action=appemail&amp;page=edit&amp;id=<?= $draftId ?>">Go to Edit</a></div>
+                        <?php else: ?>
                         <form method="post" action="admin.php?action=appemail&amp;page=review&amp;id=<?= $draftId ?>" style="display:inline-block;" onsubmit="return confirm('Send this email now via <?= $reviewMethod === 'smtp' ? 'SMTP' : 'Gmail API' ?> from <?= aea_h($reviewFrom) ?>?');">
                             <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
                             <input type="hidden" name="draft_id" value="<?= $draftId ?>">
                             <button type="submit" name="op" value="confirm_send" class="btn btn-success">Send Email</button>
                         </form>
+                        <?php endif; ?>
                         <a class="btn btn-primary" href="admin.php?action=appemail&amp;page=edit&amp;id=<?= $draftId ?>">Back to Edit</a>
                     <?php endif; ?>
                 </div>
@@ -1139,7 +1331,7 @@ require __DIR__ . '/includes/menu.php';
             <div class="panel">
                 <h4><?= $editing ? 'Edit Template' : 'Create Template' ?></h4>
                 <p class="muted">The template body includes the signature. Use the placeholders below; leave a blank line between paragraphs. If an end client name is present, {{end_client_line}} becomes "End Client: Name"; otherwise it is empty.</p>
-                <p class="muted"><strong>Placeholders:</strong> {{req_id}}, {{job_title}}, {{location}}, {{duration}}, {{job_type}}, {{job_description}}, {{end_client}}, {{end_client_line}}, {{client}}, {{skill}}, {{consultant_name}}, {{consultant_email}}, {{sm_name}}, {{sm_email}}, {{date}}</p>
+                <p class="muted"><strong>Placeholders:</strong> {{req_id}}, {{job_title}}, {{location}}, {{duration}}, {{job_type}}, {{job_description}}, {{end_client}}, {{end_client_line}}, {{client}}, {{skill}}, {{consultant_name}} (first name only), {{consultant_email}}, {{sm_name}}, {{sm_email}}, {{date}}</p>
                 <form method="post" action="admin.php?action=appemail&amp;page=templates">
                     <input type="hidden" name="csrf" value="<?= aea_h($csrf) ?>">
                     <input type="hidden" name="op" value="template_save">
@@ -1157,6 +1349,23 @@ require __DIR__ . '/includes/menu.php';
                     <div class="aea-field">
                         <label for="aea_tpl_body">Body (HTML, includes signature)</label>
                         <textarea class="ckeditor" name="body" id="aea_tpl_body" rows="15"><?= aea_h($editing['body'] ?? '') ?></textarea>
+                    </div>
+                    <div class="aea-grid">
+                        <div class="aea-field">
+                            <label for="aea_tpl_to">Default To</label>
+                            <input type="text" id="aea_tpl_to" name="default_to" value="<?= aea_h($editing['default_to'] ?? '') ?>" placeholder="name@example.com">
+                            <span class="muted">Used as To for new drafts from this template. Leave blank to use the consultant marketing email.</span>
+                        </div>
+                        <div class="aea-field">
+                            <label for="aea_tpl_cc">Default CC</label>
+                            <input type="text" id="aea_tpl_cc" name="default_cc" value="<?= aea_h($editing['default_cc'] ?? '') ?>" placeholder="email1@example.com, email2@example.com">
+                            <span class="muted">Separate emails with commas. Leave blank to use the default CC group.</span>
+                        </div>
+                        <div class="aea-field">
+                            <label for="aea_tpl_bcc">Default BCC</label>
+                            <input type="text" id="aea_tpl_bcc" name="default_bcc" value="<?= aea_h($editing['default_bcc'] ?? '') ?>" placeholder="email@example.com">
+                            <span class="muted">Added to BCC for new drafts from this template. The SM email is always added to BCC.</span>
+                        </div>
                     </div>
                     <div class="aea-field">
                         <label style="display:inline; font-weight:400;"><input type="checkbox" name="is_default" value="1" <?= !empty($editing['is_default']) ? 'checked' : '' ?>> Default template for new drafts</label>
@@ -1176,12 +1385,15 @@ require __DIR__ . '/includes/menu.php';
                 <?php else: ?>
                     <div class="scroll">
                         <table>
-                            <thead><tr><th>Name</th><th>Subject</th><th>Default</th><th>Active</th><?php if ($isAdmin): ?><th>Action</th><?php endif; ?></tr></thead>
+                            <thead><tr><th>Name</th><th>Subject</th><th>Default To</th><th>Default CC</th><th>Default BCC</th><th>Default</th><th>Active</th><?php if ($isAdmin): ?><th>Action</th><?php endif; ?></tr></thead>
                             <tbody>
                             <?php foreach ($templates as $t): ?>
                                 <tr>
                                     <td><?= aea_h($t['name']) ?></td>
                                     <td><?= aea_h($t['subject']) ?></td>
+                                    <td><?= aea_h($t['default_to'] ?? '') ?></td>
+                                    <td><?= aea_h($t['default_cc'] ?? '') ?></td>
+                                    <td><?= aea_h($t['default_bcc'] ?? '') ?></td>
                                     <td><?= (int)$t['is_default'] === 1 ? 'Yes' : '' ?></td>
                                     <td><?= (int)$t['active'] === 1 ? 'Yes' : 'No' ?></td>
                                     <?php if ($isAdmin): ?>
